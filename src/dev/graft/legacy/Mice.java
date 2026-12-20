@@ -28,8 +28,9 @@ public final class Mice {
 			dy += edy;
 		}
 		if (!grabbed) {
-			x = ex;
-			y = ey;
+			int scale = MGL.pixelScale(); // lunar-retina: native positions are in points, the game works in pixels
+			x = ex * scale;
+			y = ey * scale;
 		}
 		queue.add(new long[] {button, state ? 1 : 0, x, y, type == 3 ? edx : 0, type == 3 ? edy : 0, wheel, System.nanoTime()});
 	}
@@ -142,8 +143,8 @@ public final class Mice {
 		grabbed = grab;
 		Objc.setGrabbed(grab);
 		Objc.mousePos(pos);
-		x = pos[0];
-		y = pos[1];
+		x = pos[0] * MGL.pixelScale(); // lunar-retina
+		y = pos[1] * MGL.pixelScale();
 		dx = dy = 0;
 	}
 
@@ -153,7 +154,7 @@ public final class Mice {
 
 	public static void setCursorPosition(int nx, int ny) {
 		if (Win.isCreated()) {
-			Objc.setCursorPosition(nx, ny);
+			Objc.setCursorPosition(nx / MGL.pixelScale(), ny / MGL.pixelScale()); // lunar-retina
 		}
 		x = nx;
 		y = ny;

@@ -68,10 +68,12 @@ public final class Win {
 		}
 		pumpInput();
 		Objc.winSize(size);
-		resized = size[0] != width || size[1] != height;
-		if (size[0] > 0 && size[1] > 0) {
-			width = size[0];
-			height = size[1];
+		int scale = MGL.pixelScale(); // lunar-retina: the native window size is in points
+		int w = size[0] * scale, h = size[1] * scale;
+		resized = w != width || h != height;
+		if (w > 0 && h > 0) {
+			width = w;
+			height = h;
 		}
 	}
 

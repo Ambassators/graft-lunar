@@ -289,7 +289,57 @@ public final class MGL {
 		defH = h;
 		if (layer != 0L) {
 			Objc.drawableSize(layer, w, h);
+			objc_msgSend(layer, sel("setContentsScale:"), (double)retinaScale); // lunar-retina: drawable pixels per point
 		}
+	}
+
+	// lunar-retina: Graft renders one pixel per point (1800x1100 for an 1800x1100 window on a 2x display, then the
+	// display doubles it). With retina=true in config/graft.properties (or -Dgraft.retina=true) the window reports its
+	// size in real pixels, so the game renders at the panel's resolution: four times the pixels on a 2x display. The
+	// file is re-read when it changes, so the setting can be flipped while the game runs (the game sees a resize).
+	private static boolean retinaOn = "true".equals(System.getProperty("graft.retina"));
+	private static int retinaScale = 1;
+	private static long retinaCheckedAt, retinaStamp = -1L, retinaKey;
+	private static java.io.File retinaFile;
+
+	/** Pixels per point the game should render at: 1, or the display's scale when the retina setting is on. */
+	static int pixelScale() {
+		long now = System.nanoTime();
+		if (retinaCheckedAt != 0L && now - retinaCheckedAt < 1000000000L) {
+			return retinaScale;
+		}
+		retinaCheckedAt = now;
+		try {
+			if (retinaFile == null) {
+				java.lang.reflect.Field f = Class.forName("dev.graft.legacy.Scale").getDeclaredField("file");
+				f.setAccessible(true);
+				retinaFile = (java.io.File)f.get(null);
+			}
+			if (retinaFile != null && retinaFile.lastModified() != retinaStamp) {
+				retinaStamp = retinaFile.lastModified();
+				java.util.Properties p = new java.util.Properties();
+				try (java.io.FileReader r = new java.io.FileReader(retinaFile)) {
+					p.load(r);
+				}
+				String v = p.getProperty("retina");
+				if (v != null) {
+					retinaOn = "true".equalsIgnoreCase(v.trim());
+				}
+			}
+			if (!retinaOn) {
+				retinaScale = 1;
+			} else if (retinaScale == 1 || Win.isActive()) { // the main screen is the game's screen while it is in front
+				if (retinaKey == 0L) {
+					retinaKey = send(nsString("backingScaleFactor"), "retain");
+				}
+				long screen = send(cls("NSScreen"), "mainScreen");
+				double f = screen == 0L ? 1.0 : paceDouble(screen, retinaKey);
+				retinaScale = f >= 1.5 && f <= 4.0 ? (int)Math.round(f) : 1;
+			}
+		} catch (Throwable t) {
+			retinaScale = 1;
+		}
+		return retinaScale;
 	}
 
 	/** The window's CAMetalLayer (see {@link Win}). */
