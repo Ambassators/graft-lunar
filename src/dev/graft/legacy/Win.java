@@ -198,6 +198,7 @@ public final class Win {
 			Thread.yield();
 		}
 		nextFrame += frame;
+		MGL.paceSynced(now); // lunar-pace: the frame's work starts here
 	}
 
 	/** Display.getDrawable: there is no GL drawable (only Forge's splash screen asks, and it is kept off). */

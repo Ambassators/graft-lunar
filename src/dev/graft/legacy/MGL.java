@@ -213,10 +213,14 @@ public final class MGL {
 
 	// ---------------------------------------------------------------- per-frame transient memory
 
-	private static final int FRAMES = 2; // the CPU runs at most one frame ahead of the GPU (input latency)
+	private static final int FRAMES = 4; // lunar-pace: most frames the CPU may be ahead of the GPU; frames (2..FRAMES) is the number in use
+	static int frames = 2; // the CPU runs at most one frame ahead of the GPU (input latency)
 	private static final long[] frameCmd = new long[FRAMES];
+	private static final long[] frameCommit = new long[FRAMES]; // lunar-pace: when the frame was committed, and whether it carried a present
+	private static final boolean[] frameShown = new boolean[FRAMES];
+	private static final int[] frameRow = new int[FRAMES], frameFile = new int[FRAMES]; // lunar-perf: the frame's row in the recording
 	@SuppressWarnings("unchecked")
-	private static final ArrayList<Ring>[] rings = new ArrayList[] {new ArrayList<Ring>(), new ArrayList<Ring>(), new ArrayList<Ring>()};
+	private static final ArrayList<Ring>[] rings = new ArrayList[] {new ArrayList<Ring>(), new ArrayList<Ring>(), new ArrayList<Ring>(), new ArrayList<Ring>()};
 	private static int frame, ringIdx;
 	private static long rBuf, rOff, rAddr;
 	private static ByteBuffer rView;
@@ -332,6 +336,15 @@ public final class MGL {
 				v = p.getProperty("displayLock"); // lunar-perf: see paceLimiter
 				if (v != null) {
 					paceLock = "true".equalsIgnoreCase(v.trim());
+				}
+				v = p.getProperty("frameGrid"); // lunar-pace: see gridMode (off, auto, or frames per refresh)
+				if (v != null) {
+					v = v.trim().toLowerCase();
+					gridMode = v.equals("auto") || v.equals("true") ? 1 : v.matches("[2-8]") ? Integer.parseInt(v) : 0;
+				}
+				v = p.getProperty("gpuPacing"); // lunar-pace: see paceGpu
+				if (v != null) {
+					paceGpu = "true".equalsIgnoreCase(v.trim());
 				}
 			}
 			if (!retinaOn) {
@@ -459,7 +472,8 @@ public final class MGL {
 
 	// 1 = hand this frame to the display, 0 = drop it, -1 = no usable refresh time (use the fixed schedule).
 	private static int paceDue(long now) {
-		if (paceVsync == 0L || now - paceVsyncReadAt > 3000000L) {
+		if (paceVsync == 0L || now - paceVsyncReadAt > (ftData != null ? 0L : 3000000L)) { // every frame while recording
+
 			paceVsyncReadAt = now;
 			double ts = paceDouble(paceScreen, paceKeyTs);
 			long v = ts <= 0.0 ? 0L : (long)(ts * 1e9) + paceOffset;
@@ -472,21 +486,28 @@ public final class MGL {
 		if (v == 0L || now - v > 250000000L || v - now > period) {
 			return -1;
 		}
-		long start = v + paceBoundary + Math.floorDiv(now - v - paceBoundary, period) * period; // this frame's refresh interval
+		long lat = paceGpu ? gpuLat : 0L, eff = now + lat; // lunar-pace: when the frame is ready for the display, see gpuLat
+		long start = v + paceBoundary + Math.floorDiv(eff - v - paceBoundary, period) * period; // this frame's refresh interval
 		if (start - paceSlot < period / 2L) {
 			return 0; // that refresh already has its frame
 		}
-		long phase = now - start;
+		long phase = eff - start;
 		if (paceNewer) {
-			long next = Math.max(paceGap0, Math.max(paceGap1, paceGap2));
-			next += next / 4L + 300000L;
-			if (phase + next < period - 1000000L) {
+			long next, margin = 1000000L;
+			if (gridStart != 0L && gridK > 0) {
+				next = period / gridK; // on the grid the next frame ends one step later
+				margin = paceSafety / 2L;
+			} else {
+				next = Math.max(paceGap0, Math.max(paceGap1, paceGap2));
+				next += next / 4L + 300000L;
+			}
+			if (phase + next < period - margin) {
 				ftNewer++; // the game is fast enough to finish a newer frame in time for the same refresh
 				return 0;
 			}
 		}
 		if (phase < paceHold) {
-			long until = start + paceHold;
+			long until = start + paceHold - lat;
 			while (System.nanoTime() < until) {
 				// under 1.2 ms, a few times a second at most
 			}
@@ -514,6 +535,11 @@ public final class MGL {
 	/** Called by Win.sync; true = the wait for this frame was done here. */
 	static boolean paceLimiter(int fps) {
 		paceWorkStart = 0L;
+		paceLimitFps = fps; // lunar-pace: the game's limit, for gridWait
+		paceLimitFrame = frameNumber;
+		if (gridStart != 0L) {
+			return true; // this frame already waited for its place on the display's clock (see gridWait)
+		}
 		if (!paceLock || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L) {
 			return false;
 		}
@@ -542,6 +568,261 @@ public final class MGL {
 		paceWorkStart = System.nanoTime();
 		ftLocked++;
 		return true;
+	}
+
+
+	// lunar-pace: what the display gets is a frame whose GPU work has finished, not one that has been handed over. The
+	// hand-over rule above compared the commit time with the display's clock; the GPU finishes the frame some time later
+	// (measured per shown frame: GPUEndTime of its command buffer minus the commit time), so a frame handed over late in
+	// a refresh interval was not ready when the window server took its picture and that refresh showed nothing new.
+	// paceGpu adds the measured delay (second longest of the last 8 shown frames) to the hand-over rule. Live: field 6 of
+	// the pacing file, -Dgraft.paceGpu.
+	static boolean paceGpu = !"false".equals(System.getProperty("graft.paceGpu", "false"));
+	static boolean paceSplit = "true".equals(System.getProperty("graft.presentSplit")); // the present in a command buffer of its own
+	private static long gpuKeyKs, gpuKeyKe, gpuKeyGs, gpuKeyGe; // retained key strings
+	private static boolean gpuKeysBad;
+	private static final long[] gpuLats = new long[8], gpuRuns = new long[16];
+	private static int gpuLatAt, gpuRunAt;
+	static long gpuLat, gpuRun; // ns: commit to GPU end of shown frames; longest recent GPU run of a frame
+
+	/** A command buffer time (seconds since boot) on the System.nanoTime clock; 0 = not known. */
+	private static long cmdTime(long cb, long key) {
+		double sec = paceDouble(cb, key);
+		return sec <= 0.0 ? 0L : (long)(sec * 1e9) + paceOffset;
+	}
+
+	/** A committed command buffer has completed: note when the GPU ran it (shown frames always, every frame while recording). */
+	private static void cmdDone(long cb, long commit, boolean shown, int row, int file, int col) {
+		long[] x = ftX;
+		boolean rec = x != null && ftData != null && file == ftFiles && row >= 0 && row < FT_MAX;
+		boolean run = (frameNumber & 3) == 0 && gridMode != 0;
+		if (!shown && !rec && !run || paceSync != 1 || gpuKeysBad) {
+			return;
+		}
+		try {
+			if (gpuKeyGe == 0L) {
+				gpuKeyKs = send(nsString("kernelStartTime"), "retain");
+				gpuKeyKe = send(nsString("kernelEndTime"), "retain");
+				gpuKeyGs = send(nsString("GPUStartTime"), "retain");
+				gpuKeyGe = send(nsString("GPUEndTime"), "retain");
+				for (String k : new String[] {"kernelStartTime", "kernelEndTime", "GPUStartTime", "GPUEndTime"}) {
+					if ((send(cb, "respondsToSelector:", sel(k)) & 0xFFL) == 0L) {
+						gpuKeysBad = true; // asking for a key that is not there would raise in native code
+						return;
+					}
+				}
+			}
+			long ge = cmdTime(cb, gpuKeyGe), gs = rec || run ? cmdTime(cb, gpuKeyGs) : 0L;
+			if (shown && ge != 0L) {
+				gpuLats[gpuLatAt++ & 7] = ge - commit;
+				long a = 0L, b = 0L; // longest and second longest
+				for (int i = 0; i < 8; i++) {
+					long l = gpuLats[i];
+					if (l > a) {
+						b = a;
+						a = l;
+					} else if (l > b) {
+						b = l;
+					}
+				}
+				gpuLat = Math.max(0L, Math.min(b, pacePeriod * 3L / 4L));
+			}
+			if (run && ge != 0L && gs != 0L && col == 5) {
+				gpuRuns[gpuRunAt++ & 15] = ge - gs;
+				long m = 0L;
+				for (int i = 0; i < 16; i++) {
+					m = Math.max(m, gpuRuns[i]);
+				}
+				gpuRun = m;
+			}
+			if (rec) {
+				int o = row * FTX_COLS + col;
+				x[o] = cmdTime(cb, gpuKeyKs);
+				x[o + 1] = cmdTime(cb, gpuKeyKe);
+				x[o + 2] = gs;
+				x[o + 3] = ge;
+			}
+		} catch (Throwable t) {
+			gpuKeysBad = true;
+		}
+	}
+
+	/** Waits for a frame's GPU work, so its transient memory can be used again. */
+	private static void retire(int slot) {
+		long cb = frameCmd[slot];
+		send(cb, "waitUntilCompleted");
+		cmdDone(cb, frameCommit[slot], frameShown[slot], frameRow[slot], frameFile[slot], 5);
+		send(cb, "release");
+		frameCmd[slot] = 0L;
+	}
+
+	/** Changes how many frames the CPU may be ahead of the GPU (2..FRAMES); only between frames. */
+	private static void setFrames(int n) {
+		n = Math.max(2, Math.min(FRAMES, n));
+		if (n == frames || cmd != 0L) {
+			return;
+		}
+		for (int i = 0; i < FRAMES; i++) {
+			if (frameCmd[i] != 0L) {
+				retire(i);
+			}
+		}
+		frames = n;
+		frame = 0;
+		ArrayList<Ring> rs = rings[0];
+		for (int i = 0, c = rs.size(); i < c; i++) {
+			rs.get(i).used = 0;
+		}
+		ringIdx = 0;
+	}
+
+	// Present buffers of their own (paceSplit): kept until completed, only to read their GPU times.
+	private static final long[] splitCmd = new long[4], splitCommit = new long[4];
+	private static final int[] splitRow = new int[4], splitFile = new int[4];
+	private static int splitAt;
+
+	private static void splitDone(int i, boolean wait) {
+		long cb = splitCmd[i];
+		if (cb == 0L || !wait && send(cb, "status") < 4L) {
+			return;
+		}
+		if (wait) {
+			send(cb, "waitUntilCompleted");
+		}
+		cmdDone(cb, splitCommit[i], true, splitRow[i], splitFile[i], 9);
+		send(cb, "release");
+		splitCmd[i] = 0L;
+	}
+
+	private static void splitTrack(long cb, long commit, int row) {
+		int i = splitAt++ & 3;
+		splitDone(i, true); // four presents back: long done
+		splitCmd[i] = cb;
+		splitCommit[i] = commit;
+		splitRow[i] = row;
+		splitFile[i] = ftFiles;
+	}
+
+	// lunar-pace: frames on the display's clock. Above the refresh rate the game's limiter ran on its own clock, so the
+	// frames fell anywhere in the refresh interval and the one that was shown was a different age every time; unlimited,
+	// the GPU was kept busy by frames that are never shown. gridWait (end of present) starts every frame on a grid of k
+	// frames per refresh interval, placed so that one frame in k is finished (GPU included) paceSafety before the display
+	// takes its picture: that one is shown, the others only feed the game loop and frame blending. k is the limit divided
+	// by the refresh rate, rounded down (245 on a 120 Hz panel: 2, so the counter reads 240), or without a limit as many
+	// as the measured frame cost (CPU frame time and GPU run time) allows, up to 8. Below 2 the grid is off and the
+	// ordinary limiter runs (a 130 limit stays 130; displayLock is the opt-in for one frame per refresh). When the game
+	// cannot keep up with the grid, k drops (or the grid goes off) and comes back once the cost fits again.
+	// gridMode: 0 = off, 1 = automatic, 2..8 = that many frames per refresh. Live: field 7 of the pacing file,
+	// frameGrid in config/graft.properties, -Dgraft.frameGrid.
+	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 0)));
+	private static int gridK, gridUp, gridDown, gridUpNeed = 480, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt;
+	private static long gridStart, gridLead = 3000000L, paceBegan;
+	private static boolean gridFront = true;
+	private static final long[] gridBusy = new long[32], gridWork = new long[16], gridTmp = new long[32], gridTmp2 = new long[16];
+	static int ftGrid, ftGridOver;
+	static long ftSlept;
+
+	/** Called by Win.sync after its own wait: the frame's work starts now. */
+	static void paceSynced(long from) {
+		long now = System.nanoTime();
+		ftSlept += now - from;
+		paceBegan = now;
+	}
+
+	// Frames per refresh interval for the next frame; 0 = no grid.
+	private static int gridPick(long period) {
+		if (gridMode == 0 || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L || !gridFront) {
+			gridUp = gridDown = 0;
+			return 0;
+		}
+		long refresh = (1000000000L + period / 2L) / period;
+		boolean limited = paceLimitFrame == frameNumber - 1; // Win.sync ran since the last present: the game has a limit
+		int kmax = limited ? (int)Math.min(8L, paceLimitFps / refresh) : 8;
+		if (gridMode >= 2) {
+			return Math.min(gridMode, kmax);
+		}
+		if (kmax < 2) {
+			gridUp = gridDown = 0;
+			return 0;
+		}
+		System.arraycopy(gridBusy, 0, gridTmp, 0, 32);
+		java.util.Arrays.sort(gridTmp);
+		long cost = Math.max(gridTmp[28], gpuRun); // fourth longest of the last 32 frames; the GPU must fit as well
+		cost += cost / 8L + 200000L;
+		int fit = (int)Math.min(kmax, period / cost), k = gridK;
+		if (fit < 2) {
+			fit = 0;
+		}
+		if (fit == k) {
+			gridUp = gridDown = 0;
+		} else if (fit < k) {
+			gridUp = 0;
+			if (++gridDown >= 24) { // the game does not keep up: fewer frames per refresh, and be slower to go back up
+				k = fit;
+				gridDown = 0;
+				gridUpNeed = Math.min(gridUpNeed * 2, 20000);
+			}
+		} else {
+			gridDown = 0;
+			if (++gridUp >= (k == 0 ? 60 : gridUpNeed)) {
+				k = fit;
+				gridUp = 0;
+			}
+		}
+		return k;
+	}
+
+	/** End of present(): holds the next frame until its place on the display's clock. */
+	private static void gridWait() {
+		long end = System.nanoTime(), period = pacePeriod, began = gridStart != 0L ? gridStart : paceBegan, v = paceVsync;
+		if (began != 0L) {
+			gridBusy[gridBusyAt++ & 31] = Math.min(end - began, 100000000L);
+		}
+		if ((frameNumber & 15) == 0) {
+			try {
+				gridFront = Win.isActive();
+			} catch (Throwable t) {
+				gridFront = true;
+			}
+		}
+		int k = gridPick(period);
+		gridK = k;
+		if (k == 0 || end - v > 250000000L || v - end > period) {
+			gridStart = 0L;
+			paceBegan = end;
+			return;
+		}
+		long step = period / k;
+		if (gridStart != 0L && end - gridStart > step) {
+			ftGridOver++; // this frame took longer than its step
+		}
+		System.arraycopy(gridWork, 0, gridTmp2, 0, 16);
+		java.util.Arrays.sort(gridTmp2);
+		// From the start of the frame that is shown to the moment the display takes it: its work (second longest of the
+		// last 16), the GPU's delay and the safety margin. Grows at once, shrinks only when clearly too long.
+		long want = Math.max(500000L, Math.min(gridTmp2[14] + (paceGpu ? gpuLat : 0L) + paceSafety, period));
+		if (want > gridLead + 150000L || want < gridLead - 500000L) {
+			gridLead = want;
+		}
+		long base = v + paceBoundary - gridLead;
+		long start = base + Math.floorDiv(end - base + step - 1L, step) * step; // the first grid point from now on
+		if (gridStart != 0L && start - end > step - step / 12L) {
+			start -= step; // just late for its grid point: go at once rather than idle a whole step
+		}
+		while (start - System.nanoTime() > 1500000L) {
+			try {
+				Thread.sleep(1);
+			} catch (InterruptedException e) {
+				break;
+			}
+		}
+		while (start - System.nanoTime() > 0L) {
+			Thread.yield();
+		}
+		long now = System.nanoTime();
+		ftSlept += now - end;
+		gridStart = paceBegan = now;
+		ftGrid++;
 	}
 
 	private static boolean presentDue(long now) {
@@ -756,6 +1037,12 @@ public final class MGL {
 		long shown = blendFrame(due); // lunar-blend
 		long drawable = due ? send(layer, "nextDrawable") : 0L;
 		long ftT1 = System.nanoTime(); // lunar-perf
+		boolean split = drawable != 0L && paceSplit; // lunar-pace: the present in a command buffer of its own
+		long pc = cmd;
+		if (split) {
+			send(cmd, "commit");
+			pc = send(send(queue, "commandBuffer"), "retain");
+		}
 		if (drawable != 0L) {
 			ftPresented++; // lunar-perf
 			long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
@@ -763,22 +1050,35 @@ public final class MGL {
 			send(ca, "setTexture:", send(drawable, "texture"));
 			send(ca, "setLoadAction:", 0L);
 			send(ca, "setStoreAction:", 1L);
-			long e = send(cmd, "renderCommandEncoderWithDescriptor:", rpd);
+			long e = send(pc, "renderCommandEncoderWithDescriptor:", rpd);
 			objc_msgSend(e, S_RENDER_PIPELINE, presentPipe);
 			objc_msgSend(e, S_FTEX, shown, 0L);
 			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
 			send(e, "endEncoding");
-			send(cmd, "presentDrawable:", drawable);
+			send(pc, "presentDrawable:", drawable);
 		}
-		send(cmd, "commit");
-		frameCmd[frame] = cmd;
-		cmd = 0L;
-		frame = (frame + 1) % FRAMES;
+		send(pc, "commit");
 		long ftT2 = System.nanoTime(); // lunar-perf
+		int ftRow = ftData != null ? ftCount : -1;
+		if (split) {
+			splitTrack(pc, ftT2, ftRow);
+		}
+		if (drawable != 0L && gridStart != 0L) {
+			gridWork[gridWorkAt++ & 15] = ftT2 - gridStart; // lunar-pace: the shown frame's work, for gridWait
+		}
+		ftFlags = (drawable != 0L ? 1 : 0) | (due && drawable == 0L ? 2 : 0) | (split ? 4 : 0) | (gridStart != 0L ? gridK << 8 : 0);
+		frameCmd[frame] = cmd;
+		frameCommit[frame] = ftT2;
+		frameShown[frame] = drawable != 0L && !split;
+		frameRow[frame] = ftRow;
+		frameFile[frame] = ftFiles;
+		cmd = 0L;
+		frame = (frame + 1) % frames;
 		if (frameCmd[frame] != 0L) {
-			send(frameCmd[frame], "waitUntilCompleted");
-			send(frameCmd[frame], "release");
-			frameCmd[frame] = 0L;
+			retire(frame); // lunar-pace: was waitUntilCompleted + release here
+		}
+		for (int i = 0; i < 4; i++) {
+			splitDone(i, false);
 		}
 		ArrayList<Ring> ftRings = rings[frame]; // lunar-perf: indexed loop, the for-each allocated an Iterator every frame
 		for (int i = 0, n = ftRings.size(); i < n; i++) {
@@ -790,6 +1090,7 @@ public final class MGL {
 		frameNumber++;
 		trFrame(); // lunar-trace
 		ftFrame(ftT0, ftT1, ftT2); // lunar-perf
+		gridWait(); // lunar-pace
 	}
 
 	// ---------------------------------------------------------------- GL state
@@ -4414,9 +4715,15 @@ public final class MGL {
 	// System.nanoTime() calls a frame and one File.exists() every 32 frames. Recording allocates nothing per frame; the
 	// report is written by a daemon thread.
 	private static final int FT_COLS = 8, FT_MAX = 60000;
-	private static int ftUploads, ftPipes, ftRingAllocs, ftCount, ftFiles;
+	// lunar-pace: a second table with each frame's times on the System.nanoTime clock (0 = not known): 0 present start,
+	// 1 commit, 2 end, 3 flags (1 shown, 2 no drawable, 4 own present buffer, grid frames per refresh << 8), 4 the display's
+	// last refresh, 5-8 the frame's command buffer (kernel start, kernel end, GPU start, GPU end), 9-12 the same for the
+	// present buffer when it is separate, 13 time spent in the limiter before the frame, 14 the GPU delay estimate,
+	// 15 when the frame's work started. Written next to the report as frametime-<n>.csv.
+	private static final int FTX_COLS = 16;
+	private static int ftUploads, ftPipes, ftRingAllocs, ftCount, ftFiles, ftFlags;
 	private static long ftUploadPx, ftPipeNanos, ftLast, ftEnd, ftDraws, ftGcLast;
-	private static long[] ftData;
+	private static long[] ftData, ftX;
 	private static java.util.List<java.lang.management.GarbageCollectorMXBean> ftGcBeans;
 
 	private static long ftGc() {
@@ -4445,6 +4752,18 @@ public final class MGL {
 			d[o + 5] = ftUploadPx;
 			d[o + 6] = (long)ftPipes << 40 | Math.min(ftPipeNanos, (1L << 40) - 1);
 			d[o + 7] = (gc - ftGcLast) << 8 | Math.min(ftRingAllocs, 255);
+			long[] x = ftX; // lunar-pace
+			if (x != null) {
+				int q = ftCount * FTX_COLS;
+				x[q] = t0;
+				x[q + 1] = t2;
+				x[q + 2] = now;
+				x[q + 3] = ftFlags;
+				x[q + 4] = paceVsync;
+				x[q + 13] = ftSlept;
+				x[q + 14] = gpuLat;
+				x[q + 15] = gridStart != 0L ? gridStart : paceBegan;
+			}
 			try {
 				if (!Win.isActive()) {
 					ftInactive++; // lunar-perf: Lunar caps a background window at about 20 fps; those frames are not stalls
@@ -4454,7 +4773,8 @@ public final class MGL {
 			}
 			ftGcLast = gc;
 			if (++ftCount >= FT_MAX || now >= ftEnd) {
-				final long[] data = d;
+				final long[] data = d, xdata = ftX;
+				final long period = pacePeriod, boundary = paceBoundary;
 				final int n = ftCount, file = ftFiles++;
 				final String head = "vsync=" + vsync + " drawables=" + drawables() + " target=" + defW + "x" + defH
 					+ " pacing=" + (PRESENT_PACING && !vsync) + " shown=" + (ftPresented - ftPresentedStart) + " frames"
@@ -4462,15 +4782,23 @@ public final class MGL {
 					+ " display-locked=" + (paceSync == 1) + " (off the display clock: " + ftUnsynced + " frames, held: " + ftHeld
 					+ ", dropped for a newer one: " + ftNewer + ", refreshes with nothing new: " + ftMissed
 					+ ", limiter on the display clock: " + ftLocked + " frames)"
-					+ " frame-blend=" + (blendOn && blendFailed == 0) + " (frames mixed into a shown one: " + ftBlended + ")";
+					+ " frame-blend=" + (blendOn && blendFailed == 0) + " (frames mixed into a shown one: " + ftBlended + ")"
+					+ " gpu-aware=" + paceGpu + " (GPU delay estimate: " + gpuLat / 1000L + " us)"
+					+ " frame-grid=" + (gridMode == 0 ? "off" : gridMode == 1 ? "auto" : String.valueOf(gridMode)) + " (frames per refresh now: " + gridK
+					+ ", frames on the grid: " + ftGrid + ", longer than their step: " + ftGridOver + ", lead: " + gridLead / 1000L + " us)"
+					+ " frames-ahead=" + (frames - 1) + " own-present-buffer=" + paceSplit
+					+ " tuning=" + paceBoundary / 1000L + "/" + paceHold / 1000L + "/" + (paceNewer ? 1 : 0) + "/" + (paceLock ? 1 : 0) + "/" + paceSafety / 1000L;
 				ftData = null;
-				Thread w = new Thread(() -> ftWrite(data, n, file, head), "Graft frame-time report"); // a lambda: no new class file
+				ftX = null;
+				Thread w = new Thread(() -> ftWrite(data, xdata, n, file, head, period, boundary), "Graft frame-time report"); // a lambda: no new class file
 				w.setDaemon(true);
 				w.start();
 			}
 		} else if ((frameNumber & 31) == 0) {
 			try {
-				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing"); // lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us]", see paceDue and paceLimiter
+				// lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us] [gpu-aware 0|1] [grid 0-8] [frames ahead 1-3]
+				// [own present buffer 0|1]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit
+				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing");
 				if (tune.exists()) {
 					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
 					tune.delete();
@@ -4484,6 +4812,19 @@ public final class MGL {
 					}
 					if (f.length > 4) {
 						paceSafety = Math.max(0, Math.min(4000, Integer.parseInt(f[4]))) * 1000L;
+					}
+					if (f.length > 5) { // lunar-pace
+						paceGpu = !"0".equals(f[5]);
+					}
+					if (f.length > 6) {
+						gridMode = Math.max(0, Math.min(8, Integer.parseInt(f[6])));
+						gridUpNeed = 480;
+					}
+					if (f.length > 7) {
+						setFrames(Integer.parseInt(f[7]) + 1);
+					}
+					if (f.length > 8) {
+						paceSplit = !"0".equals(f[8]);
 					}
 				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
@@ -4501,8 +4842,9 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
-					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = 0; // lunar-perf
+					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
+					ftX = new long[FT_MAX * FTX_COLS]; // lunar-pace
 					ftData = new long[FT_MAX * FT_COLS];
 				}
 			} catch (Throwable t) {
@@ -4512,7 +4854,105 @@ public final class MGL {
 		ftLast = now;
 		ftDraws = drawCalls;
 		ftUploads = ftPipes = ftRingAllocs = 0;
-		ftUploadPx = ftPipeNanos = 0L;
+		ftUploadPx = ftPipeNanos = ftSlept = 0L;
+	}
+
+	private static String ftPct(long[] v, int n, String unit) {
+		if (n == 0) {
+			return "no samples";
+		}
+		long[] a = java.util.Arrays.copyOf(v, n);
+		java.util.Arrays.sort(a);
+		return String.format("p5 %.2f  p50 %.2f  p95 %.2f  p99 %.2f  max %.2f %s (%d)", a[n / 20] / 1e6, a[n / 2] / 1e6, a[(int)(n * 0.95)] / 1e6,
+			a[(int)(n * 0.99)] / 1e6, a[n - 1] / 1e6, unit, n);
+	}
+
+	/** lunar-pace: what the display got, from the per-frame times (see FTX_COLS); package-visible for the tests. */
+	static String ftPaceReport(long[] d, long[] x, int n, long period, long boundary) {
+		StringBuilder b = new StringBuilder("\npacing (shown = handed to the display):\n");
+		long[] step = new long[n], lat = new long[n], run = new long[n], queue = new long[n], told = new long[n], olat = new long[n];
+		int steps = 0, lats = 0, runs = 0, queues = 0, tolds = 0, olats = 0, uneven = 0, late = 0, lateKnown = 0, ngaps = 0, ahead;
+		long lastStart = 0L, lastV = 0L;
+		int[] mult = new int[5];
+		double sum = 0, sum2 = 0;
+		for (int i = 0; i < n; i++) {
+			int q = i * FTX_COLS;
+			boolean shown = (x[q + 3] & 1L) != 0L, own = (x[q + 3] & 4L) != 0L;
+			long commit = x[q + 1], ge = x[q + (own ? 12 : 8)], v = x[q + 4];
+			if (v != 0L && v != lastV) {
+				if (lastV != 0L && v > lastV) {
+					ngaps++;
+					mult[(int)Math.min(4L, Math.max(0L, ((v - lastV) * 2L + period / 2L) / period - 1L))]++; // in half refresh intervals: 0.5, 1, 1.5, 2, more
+				}
+				lastV = v;
+			}
+			if (x[q + 8] != 0L && x[q + 7] != 0L) {
+				run[runs++] = x[q + 8] - x[q + 7];
+				queue[queues++] = x[q + 7] - commit;
+				if (!shown || own) {
+					olat[olats++] = x[q + 8] - commit;
+				}
+			}
+			if (!shown) {
+				continue;
+			}
+			if (lastStart != 0L && x[q + 15] != 0L) {
+				long s = x[q + 15] - lastStart;
+				step[steps++] = s;
+				sum += s / 1e6;
+				sum2 += s / 1e6 * (s / 1e6);
+				if (Math.abs(s - period) > 1000000L) {
+					uneven++;
+				}
+			}
+			lastStart = x[q + 15];
+			if (ge != 0L) {
+				lat[lats++] = ge - commit;
+				if (v != 0L) {
+					lateKnown++;
+					if (Math.floorDiv(ge - v - boundary, period) > Math.floorDiv(commit - v - boundary, period)) {
+						late++; // the GPU finished it in a later refresh interval than the one it was handed over in
+					}
+				}
+			}
+		}
+		// How long after the GPU finished a frame the render thread was told (only frames it actually waited for). The
+		// frame waited for is 1 to 3 frames back; the distance is found from the data.
+		for (ahead = 1; ahead <= 3; ahead++) {
+			int hit = 0, tried = 0;
+			for (int i = ahead; i < n && tried < 200; i++) {
+				long ge = x[(i - ahead) * FTX_COLS + 8], end = x[i * FTX_COLS + 2];
+				if (ge != 0L && d[i * FT_COLS + 2] > 100000L) {
+					tried++;
+					if (end >= ge && end - ge < d[i * FT_COLS + 2] + 200000L) {
+						hit++;
+					}
+				}
+			}
+			if (tried > 0 && hit * 2 > tried) {
+				break;
+			}
+		}
+		if (ahead <= 3) {
+			for (int i = ahead; i < n; i++) {
+				long ge = x[(i - ahead) * FTX_COLS + 8], end = x[i * FTX_COLS + 2];
+				if (ge != 0L && d[i * FT_COLS + 2] > 100000L && end >= ge) {
+					told[tolds++] = end - ge;
+				}
+			}
+		}
+		double mean = steps == 0 ? 0 : sum / steps, sd = steps == 0 ? 0 : Math.sqrt(Math.max(0, sum2 / steps - mean * mean));
+		b.append("step between the game times of consecutive shown frames: ").append(ftPct(step, steps, "ms"))
+			.append(String.format("; standard deviation %.2f ms; more than 1 ms off the refresh interval (%.2f ms): %d of %d%n", sd, period / 1e6, uneven, steps));
+		b.append("shown frames, hand-over to GPU finished: ").append(ftPct(lat, lats, "ms"))
+			.append(String.format("; finished in a later refresh interval than handed over: %d of %d%n", late, lateKnown));
+		b.append("other frames, hand-over to GPU finished: ").append(ftPct(olat, olats, "ms")).append('\n');
+		b.append("every frame, hand-over to GPU start: ").append(ftPct(queue, queues, "ms")).append('\n');
+		b.append("every frame, GPU run time: ").append(ftPct(run, runs, "ms")).append('\n');
+		b.append("GPU finished to render thread told (frames it waited for): ").append(ftPct(told, tolds, "ms")).append('\n');
+		b.append(String.format("display refresh times seen: %d; spacing in refresh intervals: half %d, one %d, one and a half %d, two %d, more %d%n", ngaps + 1, mult[0], mult[1],
+			mult[2], mult[3], mult[4]));
+		return b.toString();
 	}
 
 	/** Report text for n recorded frames (FT_COLS longs each); package-visible for the tests. */
@@ -4594,17 +5034,50 @@ public final class MGL {
 		return String.format("%.1f", micros / 1e6);
 	}
 
-	private static void ftWrite(long[] d, int n, int file, String head) {
+	private static void ftWrite(long[] d, long[] x, int n, int file, String head, long period, long boundary) {
 		try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File("/tmp/graft-trace", "frametime-" + file + ".txt"))) {
 			String report;
 			try {
 				report = ftReport(d, n, head);
+				if (x != null) { // lunar-pace
+					int at = report.indexOf("\nhistogram");
+					String pace = ftPaceReport(d, x, n, period, boundary);
+					report = at < 0 ? report + pace : report.substring(0, at) + pace + report.substring(at);
+				}
 			} catch (Throwable t) {
 				report = "report failed: " + t + "\n";
 			}
 			w.write("recorded until " + new java.util.Date() + "\n" + report);
 		} catch (Throwable t) {
 			LOG.warn("Graft: frame-time report failed: {}", t.toString());
+		}
+		if (x == null) {
+			return;
+		}
+		try (java.io.PrintWriter w = new java.io.PrintWriter(new java.io.BufferedWriter(new java.io.FileWriter(new java.io.File("/tmp/graft-trace", "frametime-" + file + ".csv"))))) {
+			// lunar-pace: every frame, times in microseconds from the first frame's present start (empty = not known)
+			w.println("frame,interval,next,wait,draws,uploads,start,commit,end,flags,refresh,kstart,kend,gstart,gend,pkstart,pkend,pgstart,pgend,slept,delay,began");
+			long t0 = x[0];
+			StringBuilder b = new StringBuilder();
+			for (int i = 0; i < n; i++) {
+				int o = i * FT_COLS, q = i * FTX_COLS;
+				b.setLength(0);
+				b.append(i).append(',').append(d[o] / 1000L).append(',').append(d[o + 1] / 1000L).append(',').append(d[o + 2] / 1000L).append(',').append(d[o + 3]).append(',').append(d[o + 4]);
+				for (int c = 0; c < FTX_COLS; c++) {
+					long v = x[q + c];
+					b.append(',');
+					if (c == 3) {
+						b.append(v);
+					} else if (c == 13 || c == 14) {
+						b.append(v / 1000L);
+					} else if (v != 0L) {
+						b.append((v - t0) / 1000L);
+					}
+				}
+				w.println(b);
+			}
+		} catch (Throwable t) {
+			LOG.warn("Graft: frame-time table failed: {}", t.toString());
 		}
 	}
 
