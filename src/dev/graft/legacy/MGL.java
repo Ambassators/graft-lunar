@@ -320,7 +320,44 @@ public final class MGL {
 	private static final int DRAWABLES = Integer.getInteger("graft.drawables", 0);
 
 	private static long drawables() {
-		return DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync ? 2L : 3L;
+		return DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync || !PRESENT_PACING ? 2L : 3L;
+	}
+
+	// lunar-perf: present pacing. A window on macOS is composited once per display refresh, so with vsync off every
+	// frame beyond the refresh rate just waits in nextDrawable for a drawable to come back: the game is held at the
+	// refresh rate anyway (measured: 76% of the render thread's time, a flat 120.0 fps on a 120 Hz panel) and with
+	// 3 drawables a finished frame also queues behind another one. With vsync off, a frame is now handed to the
+	// display only when the display can take one (once per refresh interval, on a fixed schedule); the frames in
+	// between are rendered and dropped, so the game loop runs as fast as its own limit allows and the frame that is
+	// shown is the newest. -Dgraft.presentPacing=false restores the blocking behaviour with 2 drawables.
+	private static final boolean PRESENT_PACING = !"false".equals(System.getProperty("graft.presentPacing"));
+	private static long presentDueAt, presentInterval, presentIntervalReadAt;
+	static int ftPresented, ftPresentedStart, ftInactive;
+
+	private static boolean presentDue(long now) {
+		if (vsync || !PRESENT_PACING) {
+			return true;
+		}
+		if (presentInterval == 0L || now - presentIntervalReadAt > 2000000000L) {
+			presentIntervalReadAt = now;
+			long fps = 0L;
+			try {
+				long screen = send(cls("NSScreen"), "mainScreen");
+				fps = screen == 0L ? 0L : send(screen, "maximumFramesPerSecond");
+			} catch (Throwable t) {
+				fps = 0L;
+			}
+			if (fps < 24L || fps > 1000L) {
+				fps = 60L;
+			}
+			presentInterval = 1005000000L / fps; // half a percent slower than the display, so no frame ever queues
+		}
+		if (now < presentDueAt) {
+			return false;
+		}
+		// A fixed schedule keeps the shown rate at the refresh rate whatever the game's own frame rate is.
+		presentDueAt = now - presentDueAt > presentInterval ? now + presentInterval : presentDueAt + presentInterval;
+		return true;
 	}
 
 	private static final int DUMP_FRAME = Integer.getInteger("graft.dumpFrame", -1);
@@ -398,9 +435,10 @@ public final class MGL {
 		cmd();
 		endEncoders();
 		long ftT0 = System.nanoTime(); // lunar-perf: frame-time recorder (three clock reads a frame)
-		long drawable = send(layer, "nextDrawable");
+		long drawable = presentDue(ftT0) ? send(layer, "nextDrawable") : 0L; // lunar-perf: see presentDue
 		long ftT1 = System.nanoTime(); // lunar-perf
 		if (drawable != 0L) {
+			ftPresented++; // lunar-perf
 			long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
 			long ca = attachment(rpd);
 			send(ca, "setTexture:", send(drawable, "texture"));
@@ -4088,11 +4126,20 @@ public final class MGL {
 			d[o + 5] = ftUploadPx;
 			d[o + 6] = (long)ftPipes << 40 | Math.min(ftPipeNanos, (1L << 40) - 1);
 			d[o + 7] = (gc - ftGcLast) << 8 | Math.min(ftRingAllocs, 255);
+			try {
+				if (!Win.isActive()) {
+					ftInactive++; // lunar-perf: Lunar caps a background window at about 20 fps; those frames are not stalls
+				}
+			} catch (Throwable t) {
+				// diagnostics only
+			}
 			ftGcLast = gc;
 			if (++ftCount >= FT_MAX || now >= ftEnd) {
 				final long[] data = d;
 				final int n = ftCount, file = ftFiles++;
-				final String head = "vsync=" + vsync + " drawables=" + drawables() + " target=" + defW + "x" + defH;
+				final String head = "vsync=" + vsync + " drawables=" + drawables() + " target=" + defW + "x" + defH
+					+ " pacing=" + (PRESENT_PACING && !vsync) + " shown=" + (ftPresented - ftPresentedStart) + " frames"
+					+ " background=" + ftInactive + " frames"; // lunar-perf: frames drawn while the window was not in front
 				ftData = null;
 				Thread w = new Thread(() -> ftWrite(data, n, file, head), "Graft frame-time report"); // a lambda: no new class file
 				w.setDaemon(true);
@@ -4113,6 +4160,8 @@ public final class MGL {
 					}
 					ftGcLast = ftGc();
 					ftCount = 0;
+					ftPresentedStart = ftPresented; // lunar-perf
+					ftInactive = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftData = new long[FT_MAX * FT_COLS];
 				}
