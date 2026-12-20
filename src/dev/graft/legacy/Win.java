@@ -18,7 +18,7 @@ public final class Win {
 	private static final boolean BENCH = Boolean.getBoolean("graft.bench");
 	private static final int[] size = new int[4], events = new int[8 * 1024];
 	private static int width = 854, height = 480;
-	private static boolean created, resized, fullscreen;
+	private static boolean created, resized, resizePending, fullscreen;
 	private static String title = "Minecraft";
 	private static DisplayMode mode;
 	private static long nextFrame;
@@ -55,6 +55,12 @@ public final class Win {
 	public static void update() {
 		MGL.present();
 		pump();
+		// lunar-retina: as in LWJGL, wasResized() answers for the time since the previous update(). The flag used to be
+		// recomputed by every pump, so a size change seen by an earlier one was lost before the game asked: with
+		// retina=true the window is created at twice the size the game was told, the game never heard of it and drew
+		// into a quarter of the window until the window was resized by hand.
+		resized = resizePending;
+		resizePending = false;
 	}
 
 	public static void processMessages() {
@@ -70,7 +76,7 @@ public final class Win {
 		Objc.winSize(size);
 		int scale = MGL.pixelScale(); // lunar-retina: the native window size is in points
 		int w = size[0] * scale, h = size[1] * scale;
-		resized = w != width || h != height;
+		resizePending |= w != width || h != height;
 		if (w > 0 && h > 0) {
 			width = w;
 			height = h;

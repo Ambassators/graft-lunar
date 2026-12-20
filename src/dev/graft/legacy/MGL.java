@@ -340,7 +340,16 @@ public final class MGL {
 				v = p.getProperty("frameGrid"); // lunar-pace: see gridMode (off, auto, or frames per refresh)
 				if (v != null) {
 					v = v.trim().toLowerCase();
-					gridMode = v.equals("auto") || v.equals("true") ? 1 : v.matches("[2-8]") ? Integer.parseInt(v) : 0;
+					int m = v.equals("auto") || v.equals("true") ? 1 : v.matches("[2-8]") ? Integer.parseInt(v) : 0;
+					if (m != gridMode) {
+						gridMode = m;
+						gridReset();
+					}
+				}
+				v = p.getProperty("frameGridMax"); // lunar-pace: most frames per refresh in automatic mode
+				if (v != null && v.trim().matches("[1-8]") && Integer.parseInt(v.trim()) != gridMax) {
+					gridMax = Integer.parseInt(v.trim());
+					gridReset();
 				}
 				v = p.getProperty("gpuPacing"); // lunar-pace: see paceGpu
 				if (v != null) {
@@ -595,9 +604,9 @@ public final class MGL {
 	static boolean paceSplit = "true".equals(System.getProperty("graft.presentSplit")); // the present in a command buffer of its own
 	private static long gpuKeyKs, gpuKeyKe, gpuKeyGs, gpuKeyGe; // retained key strings
 	private static boolean gpuKeysBad;
-	private static final long[] gpuLats = new long[8], gpuRuns = new long[16];
+	private static final long[] gpuLats = new long[8], gpuRuns = new long[32], gpuTmp = new long[32];
 	private static int gpuLatAt, gpuRunAt;
-	static long gpuLat, gpuRun; // ns: commit to GPU end of shown frames; longest recent GPU run of a frame
+	static long gpuLat, gpuRun; // ns: commit to GPU end of shown frames; a frame's GPU run (lower quartile of the last 32)
 
 	/** A command buffer time (seconds since boot) on the System.nanoTime clock; 0 = not known. */
 	private static long cmdTime(long cb, long key) {
@@ -609,7 +618,7 @@ public final class MGL {
 	private static void cmdDone(long cb, long commit, boolean shown, int row, int file, int col) {
 		long[] x = ftX;
 		boolean rec = x != null && ftData != null && file == ftFiles && row >= 0 && row < FT_MAX;
-		boolean run = (frameNumber & 3) == 0 && gridMode != 0;
+		boolean run = gridMode != 0;
 		if (!shown && !rec && !run || paceSync != 1 || gpuKeysBad) {
 			return;
 		}
@@ -642,12 +651,18 @@ public final class MGL {
 				gpuLat = Math.max(0L, Math.min(b, pacePeriod * 3L / 4L));
 			}
 			if (run && ge != 0L && gs != 0L && col == 5) {
-				gpuRuns[gpuRunAt++ & 15] = ge - gs;
-				long m = 0L;
-				for (int i = 0; i < 16; i++) {
-					m = Math.max(m, gpuRuns[i]);
+				// The frame that is shown can sit on the GPU until its drawable comes free (measured: up to a whole
+				// refresh), and a queue behind it inflates the others, so the cost of a frame is the lower quartile.
+				gpuRuns[gpuRunAt++ & 31] = Math.max(1L, ge - gs);
+				if ((gpuRunAt & 7) == 0) {
+					System.arraycopy(gpuRuns, 0, gpuTmp, 0, 32);
+					java.util.Arrays.sort(gpuTmp);
+					int z = 0;
+					while (z < 32 && gpuTmp[z] == 0L) {
+						z++;
+					}
+					gpuRun = 32 - z < 8 ? 0L : gpuTmp[z + (32 - z) / 4];
 				}
-				gpuRun = m;
 			}
 			if (rec) {
 				int o = row * FTX_COLS + col;
@@ -717,24 +732,29 @@ public final class MGL {
 		splitFile[i] = ftFiles;
 	}
 
-	// lunar-pace: frames on the display's clock. Above the refresh rate the game's limiter ran on its own clock, so the
-	// frames fell anywhere in the refresh interval and the one that was shown was a different age every time; unlimited,
-	// the GPU was kept busy by frames that are never shown. gridWait (end of present) starts every frame on a grid of k
-	// frames per refresh interval, placed so that one frame in k is finished (GPU included) paceSafety before the display
-	// takes its picture: that one is shown, the others only feed the game loop and frame blending. k is the limit divided
-	// by the refresh rate, rounded down (245 on a 120 Hz panel: 2, so the counter reads 240), or without a limit as many
-	// as the measured frame cost (CPU frame time and GPU run time) allows, up to 8. Below 2 the grid is off and the
-	// ordinary limiter runs (a 130 limit stays 130; displayLock is the opt-in for one frame per refresh). When the game
-	// cannot keep up with the grid, k drops (or the grid goes off) and comes back once the cost fits again.
-	// gridMode: 0 = off, 1 = automatic, 2..8 = that many frames per refresh. Live: field 7 of the pacing file,
-	// frameGrid in config/graft.properties, -Dgraft.frameGrid.
-	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 0)));
-	private static int gridK, gridUp, gridDown, gridUpNeed = 480, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt;
-	private static long gridStart, gridLead = 3000000L, paceBegan;
-	private static boolean gridFront = true;
+	// lunar-pace: frames on the display's clock. Measured in game (120 Hz panel, 3600x2200): with a 245 limit the game's
+	// limiter ran on its own clock next to the display's 240 grid, so the frame that was shown slipped by one limiter
+	// step about ten times a second (game time between shown frames 12.2 ms instead of 8.2, 123 of 1440 steps); without
+	// a limit the loop was held by the shown frame's wait for its drawable and the steps were 6.3 to 10.4 ms.
+	// gridWait (end of present) starts every frame on a grid of k frames per refresh interval, placed so that one frame
+	// in k is handed over paceSafety before the display's refresh: that one is shown, the others only feed the game loop
+	// and frame blending. The game time between shown frames is then exactly one refresh interval, as with VSync.
+	// k is the limit divided by the refresh rate, rounded down (245 on a 120 Hz panel: 2, the counter reads 240), or
+	// without a limit as many as the measured cost of a frame allows (render thread work and GPU run time), at most
+	// gridMax. A limit under twice the refresh rate keeps the ordinary limiter (130 stays 130; displayLock is the opt-in
+	// for one frame per refresh there). When more than one frame in ten runs past its step, k goes down by one (to one
+	// frame per refresh, then off) and comes back up, more slowly each time, once the cost fits again.
+	// gridMode: 0 = off, 1 = automatic, 2..8 = that many frames per refresh. Live: field 7 of the pacing file (field 12:
+	// gridMax), frameGrid and frameGridMax in config/graft.properties, -Dgraft.frameGrid, -Dgraft.frameGridMax.
+	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 1)));
+	static int gridMax = Math.max(1, Math.min(8, Integer.getInteger("graft.frameGridMax", 8))); // most frames per refresh in automatic mode
+	static int gridBudget = 100; // percent of the refresh interval the frames may fill (live tuning only)
+	private static int gridK, gridUp, gridUpNeed = 480, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver;
+	private static long gridStart, gridLead = 3000000L, paceBegan, gridCpuLast;
+	private static boolean gridFront = true, gridDropped;
 	private static final long[] gridBusy = new long[32], gridWork = new long[16], gridTmp = new long[32], gridTmp2 = new long[16];
-	static int ftGrid, ftGridOver;
-	static long ftSlept;
+	static int ftGrid, ftGridOver, ftGridDrops;
+	static long ftSlept, gridCost;
 
 	/** Called by Win.sync after its own wait: the frame's work starts now. */
 	static void paceSynced(long from) {
@@ -743,10 +763,16 @@ public final class MGL {
 		paceBegan = now;
 	}
 
+	static void gridReset() {
+		gridK = gridUp = gridWin = gridWinOver = 0;
+		gridUpNeed = 480;
+		gridDropped = false;
+	}
+
 	// Frames per refresh interval for the next frame; 0 = no grid.
 	private static int gridPick(long period) {
 		if (gridMode == 0 || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L || !gridFront) {
-			gridUp = gridDown = 0;
+			gridUp = gridWin = gridWinOver = 0;
 			return 0;
 		}
 		long refresh = (1000000000L + period / 2L) / period;
@@ -755,42 +781,66 @@ public final class MGL {
 		if (gridMode >= 2) {
 			return Math.min(gridMode, kmax);
 		}
-		if (kmax < 2) {
-			gridUp = gridDown = 0;
-			return 0;
+		kmax = Math.min(kmax, gridMax);
+		if (limited ? paceLimitFps < 2L * refresh : gridMax < 2) {
+			gridUp = gridWin = gridWinOver = 0;
+			return 0; // a limit under twice the refresh rate keeps the ordinary limiter (130 stays 130)
 		}
+		// What one frame costs: the render thread's own work (fourth longest of the last 32, waits left out) and the
+		// GPU's run time. Neither includes the wait for a drawable, which made the old estimate too high to ever start.
 		System.arraycopy(gridBusy, 0, gridTmp, 0, 32);
 		java.util.Arrays.sort(gridTmp);
-		long cost = Math.max(gridTmp[28], gpuRun); // fourth longest of the last 32 frames; the GPU must fit as well
+		long cost = Math.max(gridTmp[28], gpuRun);
 		cost += cost / 8L + 200000L;
-		int fit = (int)Math.min(kmax, period / cost), k = gridK;
-		if (fit < 2) {
-			fit = 0;
+		gridCost = cost;
+		int fit = (int)Math.min(kmax, period * gridBudget / 100L / cost), k = gridK;
+		if (k == 0 && gpuRun == 0L && !gpuKeysBad) {
+			return 0; // no GPU times yet
 		}
-		if (fit == k) {
-			gridUp = gridDown = 0;
-		} else if (fit < k) {
-			gridUp = 0;
-			if (++gridDown >= 24) { // the game does not keep up: fewer frames per refresh, and be slower to go back up
-				k = fit;
-				gridDown = 0;
+		if (k == 0) {
+			// Start once the game has been eligible for a while: at the limit's own number (245 on 120 Hz: 2), without a
+			// limit at what the cost allows; one per refresh after the grid had to give up.
+			if (fit < 1 || ++gridUp < (gridDropped ? gridUpNeed : 60)) {
+				if (fit < 1) {
+					gridUp = 0;
+				}
+				return 0;
+			}
+			gridUp = gridWin = gridWinOver = 0;
+			return gridDropped ? 1 : limited ? kmax : fit;
+		}
+		if (k > kmax) {
+			gridUp = gridWin = gridWinOver = 0;
+			return kmax;
+		}
+		if (gridWin >= 64) {
+			// Down on evidence: more than one frame in ten ran past its step. Be slower to go back up each time.
+			boolean down = gridWinOver >= 7;
+			gridWin = gridWinOver = 0;
+			if (down) {
+				gridUp = 0;
 				gridUpNeed = Math.min(gridUpNeed * 2, 20000);
+				gridDropped = true;
+				ftGridDrops++;
+				return k - 1;
+			}
+		}
+		if (fit > k) {
+			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted for a while
+				gridUp = gridWin = gridWinOver = 0;
+				return k + 1;
 			}
 		} else {
-			gridDown = 0;
-			if (++gridUp >= (k == 0 ? 60 : gridUpNeed)) {
-				k = fit;
-				gridUp = 0;
-			}
+			gridUp = 0;
 		}
 		return k;
 	}
 
 	/** End of present(): holds the next frame until its place on the display's clock. */
 	private static void gridWait() {
-		long end = System.nanoTime(), period = pacePeriod, began = gridStart != 0L ? gridStart : paceBegan, v = paceVsync;
-		if (began != 0L) {
-			gridBusy[gridBusyAt++ & 31] = Math.min(end - began, 100000000L);
+		long end = System.nanoTime(), period = pacePeriod, v = paceVsync;
+		if (gridCpuLast > 0L) {
+			gridBusy[gridBusyAt++ & 31] = Math.min(gridCpuLast, 100000000L);
 		}
 		if ((frameNumber & 15) == 0) {
 			try {
@@ -807,8 +857,12 @@ public final class MGL {
 			return;
 		}
 		long step = period / k;
-		if (gridStart != 0L && end - gridStart > step) {
-			ftGridOver++; // this frame took longer than its step
+		if (gridStart != 0L) {
+			gridWin++;
+			if (end - gridStart > step) {
+				ftGridOver++; // this frame took longer than its step
+				gridWinOver++;
+			}
 		}
 		System.arraycopy(gridWork, 0, gridTmp2, 0, 16);
 		java.util.Arrays.sort(gridTmp2);
@@ -1080,6 +1134,8 @@ public final class MGL {
 		if (drawable != 0L && gridStart != 0L) {
 			gridWork[gridWorkAt++ & 15] = ftT2 - gridStart; // lunar-pace: the shown frame's work, for gridWait
 		}
+		long gridFrom = gridStart != 0L ? gridStart : paceBegan; // lunar-pace: this frame's own work, for gridPick
+		gridCpuLast = gridFrom == 0L ? 0L : ftT0 - gridFrom + (ftT2 - ftT1);
 		ftFlags = (drawable != 0L ? 1 : 0) | (due && drawable == 0L ? 2 : 0) | (split ? 4 : 0) | (gridStart != 0L ? gridK << 8 : 0);
 		frameCmd[frame] = cmd;
 		frameCommit[frame] = ftT2;
@@ -4799,7 +4855,8 @@ public final class MGL {
 					+ " frame-blend=" + (blendOn && blendFailed == 0) + " (frames mixed into a shown one: " + ftBlended + ")"
 					+ " gpu-aware=" + paceGpu + " (GPU delay estimate: " + gpuLat / 1000L + " us)"
 					+ " frame-grid=" + (gridMode == 0 ? "off" : gridMode == 1 ? "auto" : String.valueOf(gridMode)) + " (frames per refresh now: " + gridK
-					+ ", frames on the grid: " + ftGrid + ", longer than their step: " + ftGridOver + ", lead: " + gridLead / 1000L + " us)"
+					+ ", most: " + gridMax + ", frames on the grid: " + ftGrid + ", longer than their step: " + ftGridOver + ", stepped down: " + ftGridDrops
+					+ " times, cost of a frame: " + gridCost / 1000L + " us, GPU run: " + gpuRun / 1000L + " us, lead: " + gridLead / 1000L + " us)"
 					+ " frames-ahead=" + (frames - 1) + " own-present-buffer=" + paceSplit + " present-sync=" + (vsync || paceDispSync)
 					+ " tuning=" + paceBoundary / 1000L + "/" + paceHold / 1000L + "/" + (paceNewer ? 1 : 0) + "/" + (paceLock ? 1 : 0) + "/" + paceSafety / 1000L;
 				ftData = null;
@@ -4811,8 +4868,8 @@ public final class MGL {
 		} else if ((frameNumber & 31) == 0) {
 			try {
 				// lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us] [gpu-aware 0|1] [grid 0-8] [frames ahead 1-3]
-				// [own present buffer 0|1] [display-synced presents 0|1] [drawables 0|2|3]", see paceDue, paceLimiter, paceGpu,
-				// gridMode, setFrames, paceSplit, paceDispSync
+				// [own present buffer 0|1] [display-synced presents 0|1] [drawables 0|2|3] [most frames per refresh 1-8]
+				// [grid budget percent]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit, paceDispSync
 				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing");
 				if (tune.exists()) {
 					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
@@ -4832,8 +4889,11 @@ public final class MGL {
 						paceGpu = !"0".equals(f[5]);
 					}
 					if (f.length > 6) {
-						gridMode = Math.max(0, Math.min(8, Integer.parseInt(f[6])));
-						gridUpNeed = 480;
+						int m = Math.max(0, Math.min(8, Integer.parseInt(f[6])));
+						if (m != gridMode) {
+							gridMode = m;
+							gridReset();
+						}
 					}
 					if (f.length > 7) {
 						setFrames(Integer.parseInt(f[7]) + 1);
@@ -4849,6 +4909,16 @@ public final class MGL {
 					}
 					if (f.length > 9) {
 						layerMode();
+					}
+					if (f.length > 11) {
+						int m = Math.max(1, Math.min(8, Integer.parseInt(f[11])));
+						if (m != gridMax) {
+							gridMax = m;
+							gridReset();
+						}
+					}
+					if (f.length > 12) {
+						gridBudget = Math.max(50, Math.min(300, Integer.parseInt(f[12])));
 					}
 				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
@@ -4866,7 +4936,7 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
-					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = 0; // lunar-perf
+					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = ftGridDrops = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftX = new long[FT_MAX * FTX_COLS]; // lunar-pace
 					ftData = new long[FT_MAX * FT_COLS];
