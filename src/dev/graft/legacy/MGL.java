@@ -853,7 +853,12 @@ public final class MGL {
 		// game, same view at 3600x2200: 3.4-4.5 ms at one per refresh, 2.9 ms at two). With the spare room asked for, a
 		// game that had stepped down during a world load stayed at one per refresh (120 fps with a 245 limit) although
 		// two ran without a single late frame. The evidence rule above takes a failed trial back, more slowly each time.
-		if (fit > k) {
+		// The same lock as before the grid starts can hold at one per refresh (measured after the display slept and woke:
+		// 120 fps, every frame 2.8 ms in nextDrawable, GPU run reading 8.0 ms for a frame that takes 3.1 ms, no frame past
+		// its step). The cost then never fits, so the trial is allowed on the render thread's own work; in game the step
+		// to two ended the lock at once (GPU run back at 3.1 ms, 240 fps, no late frame) and automatic mode then held it.
+		boolean stuck = k == 1 && kmax >= 2 && fit < 2 && gpuRun > period * 3L / 4L && 2L * (gridTmp[28] + gridTmp[28] / 8L + 200000L) <= period;
+		if (fit > k || stuck) {
 			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted for a while
 				gridUp = gridWin = gridWinOver = 0;
 				return k + 1;
