@@ -438,7 +438,7 @@ public final class MGL {
 	// The fixed schedule stays as the fallback when the refresh time cannot be read.
 	private static long paceScreen, paceProc, paceKeyTs, paceKeyUp; // retained Objective-C objects
 	private static int paceSync; // 0 = not tried yet, 1 = refresh times available, -1 = not available
-	private static long paceOffset, paceVsync, paceVsyncReadAt, paceSlot = Long.MIN_VALUE / 2, paceLastFrame, paceGap0, paceGap1, paceGap2;
+	private static long paceOffset, paceVsync, paceVsyncReadAt, paceSlot = Long.MIN_VALUE / 2, paceLastFrame, paceGap0, paceGap1, paceGap2, paceDrawWait;
 	private static long pacePeriod = 8333333L;
 	static long paceBoundary = -200000L, paceHold = 1200000L; // ns: where a refresh interval starts, how long after that a frame is held
 	static boolean paceNewer = !"false".equals(System.getProperty("graft.presentNewest"));
@@ -816,7 +816,8 @@ public final class MGL {
 		if (pinned) {
 			// Without the grid the game can lock at one frame per refresh with every frame waiting a whole refresh for
 			// its drawable; the GPU run then reads a refresh interval whatever the frame costs. The render thread's
-			// work fits, so start at one per refresh: on the grid the GPU run is true again and the steps up follow.
+			// work fits, so start anyway, at two per refresh where allowed (in game the lock ended each time the grid
+			// ran at two with a lead of 2 ms); on the grid the GPU run is true again and the steps up or down follow.
 			fit = 1;
 		}
 		if (k == 0) {
@@ -829,7 +830,7 @@ public final class MGL {
 				return 0;
 			}
 			gridUp = gridWin = gridWinOver = 0;
-			return gridDropped || pinned ? 1 : limited ? kmax : fit;
+			return gridDropped ? 1 : pinned ? Math.min(kmax, 2) : limited ? kmax : fit;
 		}
 		if (k > kmax) {
 			gridUp = gridWin = gridWinOver = 0;
@@ -957,7 +958,12 @@ public final class MGL {
 		}
 		paceGap2 = paceGap1;
 		paceGap1 = paceGap0;
-		paceGap0 = now - paceLastFrame;
+		// Without the previous frame's wait in nextDrawable. Counted in, the game could lock at one frame per refresh:
+		// a frame handed over just after a refresh makes the next nextDrawable block until the following refresh, the
+		// gap then read a whole refresh interval, "a newer frame would not be ready in time" held for every frame, and
+		// each one was again handed over just after the refresh (measured: 120 fps with a 245 limit and without one,
+		// nextDrawable 90% of the time, until the hand-over was moved by hand).
+		paceGap0 = Math.max(0L, now - paceLastFrame - paceDrawWait);
 		paceLastFrame = now;
 		if (paceSync == 1) {
 			try {
@@ -1140,8 +1146,10 @@ public final class MGL {
 		long ftT0 = System.nanoTime(); // lunar-perf: frame-time recorder (three clock reads a frame)
 		boolean due = presentDue(ftT0); // lunar-perf: see presentDue
 		long shown = blendFrame(due); // lunar-blend
+		long ndFrom = due ? System.nanoTime() : 0L;
 		long drawable = due ? send(layer, "nextDrawable") : 0L;
 		long ftT1 = System.nanoTime(); // lunar-perf
+		paceDrawWait = due ? ftT1 - ndFrom : 0L; // lunar-pace: time blocked for a drawable is not the frame's work
 		boolean split = drawable != 0L && paceSplit; // lunar-pace: the present in a command buffer of its own
 		long pc = cmd;
 		if (split) {
@@ -1172,7 +1180,7 @@ public final class MGL {
 			// lunar-pace: the shown frame's work, for gridWait. Without the wait in nextDrawable: counted in, one blocked
 			// call made the lead a whole refresh interval, the hand-over then came after the refresh, where nextDrawable
 			// blocks every time, and the game stayed at one frame per refresh (measured: 120 fps, nextDrawable 90%).
-			gridWork[gridWorkAt++ & 15] = ftT0 - gridStart + (ftT2 - ftT1);
+			gridWork[gridWorkAt++ & 15] = ftT2 - gridStart - paceDrawWait;
 		}
 		long gridFrom = gridStart != 0L ? gridStart : paceBegan; // lunar-pace: this frame's own work, for gridPick
 		gridCpuLast = gridFrom == 0L ? 0L : ftT0 - gridFrom + (ftT2 - ftT1);
