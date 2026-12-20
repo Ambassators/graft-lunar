@@ -856,10 +856,11 @@ public final class MGL {
 			gridWin = gridWinOver = 0;
 			if (down) {
 				gridUp = gridCalm = 0;
-				// At most 4800 frames (40 s at one per refresh): at 20000 a game that had stepped down a few times (a
-				// heavier scene, a resize) showed 120 fps under a 245 limit for minutes after two fitted again, until it
-				// was sent to the background and back, which starts the grid afresh.
-				gridUpNeed = Math.min(gridUpNeed * 2, 4800);
+				// At most 4800 frames (40 s at one per refresh) below three per refresh: at 20000 a game that had stepped
+				// down a few times (a heavier scene, a resize) showed 120 fps under a 245 limit for minutes after two
+				// fitted again, until it was sent to the background and back, which starts the grid afresh. A step above
+				// two that did not hold is tried again more rarely (20000 frames, about a minute).
+				gridUpNeed = Math.min(gridUpNeed * 2, k >= 3 ? 20000 : 4800);
 				gridDropped = true;
 				ftGridDrops++;
 				return k - 1;
@@ -950,7 +951,15 @@ public final class MGL {
 		// and the safety margin plus half a millisecond. Grows at once, shrinks only when clearly too long. The frame
 		// has to be handed over before the refresh: a drawable taken after it cannot be drawn into until the refresh
 		// after that (measured: 50 refreshes with nothing new in 15 s when the hand-over was moved 1.5 ms later).
-		long want = Math.max(500000L, Math.min(gridTmp2[14] + (paceGpu ? gpuLat : 0L) + paceSafety + 500000L, period));
+		// Two long frames within the last 16 (a chunk load, a collection) are not the frame's work: counted in, they made
+		// the lead a whole refresh interval for 16 frames, every place then lay 0.2 ms before a refresh, the drawable is
+		// free 0.8 ms after it, so every frame started a millisecond after its place, counted as late, and the grid stepped
+		// down to off (in game on a server hub, 1800x1100 without a limit: both step downs in 110 s came right after such a
+		// run of 15 and 28 frames; the game then showed 1000 fps for 20000 frames and 120 fps after that). So: at most twice
+		// the median plus a millisecond, and display-synced never so long that a place falls before the drawable is free.
+		long work = Math.min(gridTmp2[14], 2L * gridTmp2[8] + 1000000L);
+		long want = Math.max(500000L, Math.min(work + (paceGpu ? gpuLat : 0L) + paceSafety + 500000L,
+				paceDispSync ? Math.max(period / 2L, period - 1500000L) : period));
 		if (want > gridLead + 150000L || want < gridLead - 500000L) {
 			gridLead = want;
 		}
