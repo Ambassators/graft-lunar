@@ -958,9 +958,15 @@ public final class MGL {
 		// refresh for its drawable, end after the next place too and start "at once" again, every time: the game then
 		// began each frame just after the refresh and spent the rest of it blocked (in game after one missed refresh:
 		// frames started 0.9 ms after the refresh, 7.5 ms in nextDrawable each, and every one counted as late).
+		// Display-synced, a frame that ends just past a place between two shown ones also goes at once whatever its own
+		// length: the shown frame ends when its drawable is free, just after the refresh, and with a lead near one step
+		// that is just past the next place. Waiting for the place after (the shown one) left out every second in-between
+		// frame: three frames in two refreshes at two per refresh, the GPU slowed its clock under the lighter load (4.2 ms
+		// a frame against 2.1 ms), two no longer fitted and the grid stepped down to one (in game: 163 and 135 fps where
+		// forced two then ran at 238.8 with the GPU back at 2.1 ms).
 		if (gridStart != 0L && (Math.floorMod(place - 1L, (long)k) == 0L
 				? gridStart < passed - step / 4L && (!paceDispSync || end < passed + gridLead - paceBoundary)
-				: end - gridStart > step && end - passed < step / 2L)) {
+				: (paceDispSync || end - gridStart > step) && end - passed < step / 2L)) {
 			start = end;
 			place--;
 		}
