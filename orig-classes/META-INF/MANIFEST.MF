@@ -1,0 +1,5 @@
+Manifest-Version: 1.0
+FMLCorePlugin: dev.graft.legacy.GraftCorePlugin
+FMLCorePluginContainsFMLMod: true
+ForceLoadAsMod: true
+
