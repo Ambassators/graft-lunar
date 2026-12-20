@@ -773,11 +773,11 @@ public final class MGL {
 	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 1)));
 	static int gridMax = Math.max(1, Math.min(8, Integer.getInteger("graft.frameGridMax", 8))); // most frames per refresh in automatic mode
 	static int gridBudget = 100; // percent of the refresh interval the frames may fill (live tuning only)
-	private static int gridK, gridUp, gridUpNeed = 480, gridCalm, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver, gridWinAll, gridWallAt, gridGrace;
-	private static long gridStart, gridLead = 3000000L, paceBegan, gridCpuLast, gridShownAt;
+	private static int gridK, gridUp, gridUpNeed = 480, gridCalm, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver, gridWinAll, gridWallAt, gridGrace, gridLateWins, gridShiftAt;
+	private static long gridStart, gridLead = 3000000L, paceBegan, gridCpuLast, gridShownAt, gridShift;
 	private static boolean gridFront = true, gridDropped, gridShow;
 	static boolean gridSlot = !"false".equals(System.getProperty("graft.frameGridSlot")); // see paceDue; live: field 14 of the pacing file
-	private static final long[] gridBusy = new long[32], gridWork = new long[16], gridTmp = new long[32], gridTmp2 = new long[16], gridWall = new long[32], gridIdle = new long[32];
+	private static final long[] gridBusy = new long[32], gridWork = new long[16], gridTmp = new long[32], gridTmp2 = new long[16], gridWall = new long[32], gridIdle = new long[32], gridBlock = new long[16];
 	static int ftGrid, ftGridOver, ftGridDrops;
 	static long ftSlept, gridCost;
 
@@ -789,7 +789,8 @@ public final class MGL {
 	}
 
 	static void gridReset() {
-		gridK = gridUp = gridWin = gridWinOver = gridCalm = gridGrace = 0;
+		gridK = gridUp = gridWin = gridWinOver = gridCalm = gridGrace = gridLateWins = 0;
+		gridShift = 0L;
 		gridUpNeed = 480;
 		gridDropped = false;
 	}
@@ -852,10 +853,13 @@ public final class MGL {
 		if (gridWin >= 64) {
 			// Down on evidence: more than one frame in ten ran past its step. Be slower to go back up each time.
 			// Display-synced also when the grid is not filled: fewer than k - 1/2 frames for each shown one over the window.
-			boolean down = gridWinOver >= 7 || paceDispSync && 2L * gridWinAll < 64L * (2L * k - 1L);
+			// Late frames have to fill two windows in a row (about a second): one hitch gives a burst of them (in game 14
+			// within 64 shown frames after two long frames), a scene that is too heavy gives them all the time.
+			gridLateWins = gridWinOver >= 7 ? gridLateWins + 1 : 0;
+			boolean down = gridLateWins >= 2 || paceDispSync && 2L * gridWinAll < 64L * (2L * k - 1L);
 			gridWin = gridWinOver = 0;
 			if (down) {
-				gridUp = gridCalm = 0;
+				gridUp = gridCalm = gridLateWins = 0;
 				// At most 4800 frames (40 s at one per refresh) below three per refresh: at 20000 a game that had stepped
 				// down a few times (a heavier scene, a resize) showed 120 fps under a 245 limit for minutes after two
 				// fitted again, until it was sent to the background and back, which starts the grid afresh. A step above
@@ -958,8 +962,28 @@ public final class MGL {
 		// run of 15 and 28 frames; the game then showed 1000 fps for 20000 frames and 120 fps after that). So: at most twice
 		// the median plus a millisecond, and display-synced never so long that a place falls before the drawable is free.
 		long work = Math.min(gridTmp2[14], 2L * gridTmp2[8] + 1000000L);
+		// Display-synced, the frame that is shown usually cannot be handed over when its work is done: both drawables are
+		// in use until 0.8 ms after the refresh (in game 89% of the shown frames at two per refresh and 99% at one waited
+		// 2.3-3.3 ms in nextDrawable; a hand-over that late is on screen at the same refresh as one 5 ms later). The lead
+		// then only made the frame start early, and with the GPU clocked down (its run for the same view 4.0 ms against
+		// 1.0 ms) the frame before it, which waits for the shown frame's GPU work, ran 0.5-0.9 ms into that early place:
+		// counted as late often enough, the grid left two per refresh after 16 s and showed 120 fps. So the wait itself
+		// sets the lead: every 16 shown frames it moves by what their median wait is above or below a millisecond.
 		long want = Math.max(500000L, Math.min(work + (paceGpu ? gpuLat : 0L) + paceSafety + 500000L,
 				paceDispSync ? Math.max(period / 2L, period - 1500000L) : period));
+		if (!paceDispSync) {
+			gridShift = 0L;
+		} else if (gridWorkAt - gridShiftAt >= 16) {
+			gridShiftAt = gridWorkAt;
+			System.arraycopy(gridBlock, 0, gridTmp2, 0, 16);
+			java.util.Arrays.sort(gridTmp2);
+			long over = gridTmp2[8] - 1000000L;
+			if (over > 600000L || over < -600000L) {
+				gridShift += over;
+			}
+		}
+		gridShift = Math.max(0L, Math.min(gridShift, want - 500000L)); // the lead stays at half a millisecond or more
+		want -= gridShift;
 		if (want > gridLead + 150000L || want < gridLead - 500000L) {
 			gridLead = want;
 		}
@@ -1284,6 +1308,7 @@ public final class MGL {
 			// lunar-pace: the shown frame's work, for gridWait. Without the wait in nextDrawable: counted in, one blocked
 			// call made the lead a whole refresh interval, the hand-over then came after the refresh, where nextDrawable
 			// blocks every time, and the game stayed at one frame per refresh (measured: 120 fps, nextDrawable 90%).
+			gridBlock[gridWorkAt & 15] = paceDrawWait;
 			gridWork[gridWorkAt++ & 15] = ftT2 - gridStart - paceDrawWait;
 		}
 		long gridFrom = gridStart != 0L ? gridStart : paceBegan; // lunar-pace: this frame's own work, for gridPick
