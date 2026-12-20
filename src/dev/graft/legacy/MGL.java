@@ -848,17 +848,17 @@ public final class MGL {
 				return k - 1;
 			}
 		}
-		// Going up is a trial once the cost fits at all, not only with room to spare: the GPU's run time read at k frames
-		// per refresh is longer than it will be at k + 1, because the GPU clocks down under a light load (measured in
-		// game, same view at 3600x2200: 3.4-4.5 ms at one per refresh, 2.9 ms at two). With the spare room asked for, a
-		// game that had stepped down during a world load stayed at one per refresh (120 fps with a 245 limit) although
-		// two ran without a single late frame. The evidence rule above takes a failed trial back, more slowly each time.
-		// The same lock as before the grid starts can hold at one per refresh (measured after the display slept and woke:
-		// 120 fps, every frame 2.8 ms in nextDrawable, GPU run reading 8.0 ms for a frame that takes 3.1 ms, no frame past
-		// its step). The cost then never fits, so the trial is allowed on the render thread's own work; in game the step
-		// to two ended the lock at once (GPU run back at 3.1 ms, 240 fps, no late frame) and automatic mode then held it.
-		boolean stuck = k == 1 && kmax >= 2 && fit < 2 && gpuRun > period * 3L / 4L && 2L * (gridTmp[28] + gridTmp[28] / 8L + 200000L) <= period;
-		if (fit > k || stuck) {
+		// From one frame per refresh the step to two is a trial on the render thread's own work alone. The GPU's run time
+		// read at one per refresh does not say what two will cost: the GPU clocks down under the lighter load (measured in
+		// game, same view at 3600x2200: 3.4-4.5 ms at one per refresh, 2.9-3.1 ms at two), and in the lock that can hold
+		// after the display slept and woke it reads a whole refresh interval (8.0 ms, every frame 2.8 ms in nextDrawable).
+		// With the GPU time in the test, a game that had stepped down during a world load, or woken into the lock, stayed
+		// at 120 fps with a 245 limit although two per refresh then ran without a late frame (forced live: 240.0 fps, 0 of
+		// 1800 steps off, GPU run back at 3.1 ms). The evidence rule above takes a failed trial back, more slowly each time.
+		// Above one per refresh the cost has to fit with room to spare, as before.
+		boolean up = k == 1 ? kmax >= 2 && 2L * (gridTmp[28] + gridTmp[28] / 8L + 200000L) <= period
+				: fit > k && (k + 1L) * cost <= period * 9L / 10L;
+		if (up) {
 			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted for a while
 				gridUp = gridWin = gridWinOver = 0;
 				return k + 1;
