@@ -113,7 +113,10 @@ public final class Win {
 		Objc.winSize(size);
 		int scale = MGL.pixelScale(); // lunar-retina: the native window size is in points
 		int w = size[0] * scale, h = size[1] * scale;
-		resizePending |= w != width || h != height;
+		if ((w != width || h != height) && w > 0 && h > 0) {
+			resizePending = true;
+			MGL.gridReset(); // lunar-pace: another size is another frame cost; start the frame grid afresh
+		}
 		if (w > 0 && h > 0) {
 			width = w;
 			height = h;

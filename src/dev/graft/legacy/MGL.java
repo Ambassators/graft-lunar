@@ -577,6 +577,9 @@ public final class MGL {
 	/** Called by Win.sync; true = the wait for this frame was done here. */
 	static boolean paceLimiter(int fps) {
 		paceWorkStart = 0L;
+		if (fps != paceLimitFps && paceLimitFps != 0) {
+			gridReset(); // a new limit: what the grid learned under the old one no longer holds
+		}
 		paceLimitFps = fps; // lunar-pace: the game's limit, for gridWait
 		paceLimitFrame = frameNumber;
 		if (gridStart != 0L) {
@@ -770,7 +773,7 @@ public final class MGL {
 	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 1)));
 	static int gridMax = Math.max(1, Math.min(8, Integer.getInteger("graft.frameGridMax", 8))); // most frames per refresh in automatic mode
 	static int gridBudget = 100; // percent of the refresh interval the frames may fill (live tuning only)
-	private static int gridK, gridUp, gridUpNeed = 480, gridCalm, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver, gridWinAll, gridWallAt;
+	private static int gridK, gridUp, gridUpNeed = 480, gridCalm, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver, gridWinAll, gridWallAt, gridGrace;
 	private static long gridStart, gridLead = 3000000L, paceBegan, gridCpuLast, gridShownAt;
 	private static boolean gridFront = true, gridDropped, gridShow;
 	static boolean gridSlot = !"false".equals(System.getProperty("graft.frameGridSlot")); // see paceDue; live: field 14 of the pacing file
@@ -786,7 +789,7 @@ public final class MGL {
 	}
 
 	static void gridReset() {
-		gridK = gridUp = gridWin = gridWinOver = gridCalm = 0;
+		gridK = gridUp = gridWin = gridWinOver = gridCalm = gridGrace = 0;
 		gridUpNeed = 480;
 		gridDropped = false;
 	}
@@ -837,6 +840,7 @@ public final class MGL {
 				return 0;
 			}
 			gridUp = gridWin = gridWinOver = 0;
+			gridGrace = 120;
 			// Display-synced it starts at two at most and goes up on what the game then shows (see the step up below): the
 			// cost estimate started it at three at 3600x2200, where only two fit (256 fps on a grid of three, uneven).
 			return gridDropped ? 1 : pinned ? Math.min(kmax, 2) : Math.min(paceDispSync ? 2 : 8, limited ? kmax : fit);
@@ -852,7 +856,10 @@ public final class MGL {
 			gridWin = gridWinOver = 0;
 			if (down) {
 				gridUp = gridCalm = 0;
-				gridUpNeed = Math.min(gridUpNeed * 2, 20000);
+				// At most 4800 frames (40 s at one per refresh): at 20000 a game that had stepped down a few times (a
+				// heavier scene, a resize) showed 120 fps under a 245 limit for minutes after two fitted again, until it
+				// was sent to the background and back, which starts the grid afresh.
+				gridUpNeed = Math.min(gridUpNeed * 2, 4800);
 				gridDropped = true;
 				ftGridDrops++;
 				return k - 1;
@@ -899,6 +906,7 @@ public final class MGL {
 		if (up) {
 			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted for a while
 				gridUp = gridWin = gridWinOver = 0;
+				gridGrace = 120; // shown frames before the step is judged: the GPU needs about a second to clock up
 				return k + 1;
 			}
 		} else {
@@ -995,12 +1003,19 @@ public final class MGL {
 				// the refresh. A frame that only fills the step between two shown ones may run long: the shown frame
 				// waits for its drawable until the refresh anyway. With every frame's length counted, automatic mode left
 				// two per refresh within seconds of reaching it (119.6 fps over 15 s where forced two ran at 238.8).
-				if (gridWin++ == 0) {
-					gridWinAll = 0;
-				}
-				if (now - (base + place * step) > 1000000L) {
+				boolean late = now - (base + place * step) > 1000000L;
+				if (late) {
 					ftGridOver++;
-					gridWinOver++;
+				}
+				if (gridGrace > 0) {
+					gridGrace--; // just started or stepped up: see gridPick
+				} else {
+					if (gridWin++ == 0) {
+						gridWinAll = 0;
+					}
+					if (late) {
+						gridWinOver++;
+					}
 				}
 			}
 		}
