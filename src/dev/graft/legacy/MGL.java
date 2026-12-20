@@ -438,6 +438,53 @@ public final class MGL {
 		return 1;
 	}
 
+	// lunar-perf: frame limiter locked to the display. With the game's limit just above the refresh rate (130 on a
+	// 120 Hz panel) the limiter and the display beat against each other: ten frames a second are dropped, and the
+	// render thread sits in Win.sync for two thirds of every frame anyway (profiled: 68%). When the limit is between
+	// the refresh rate and 1.25 times it, the limiter waits on the display's clock instead of its own: each frame is
+	// started so that it ends just before the display takes one (start = hand-over point - longest of the last 16
+	// frames' work - 0.7 ms). Every refresh then gets exactly one frame, the same age each time. Limits further away
+	// (or unlimited) keep the ordinary limiter. -Dgraft.displayLock=false or the live file turns it off.
+	static boolean paceLock = !"false".equals(System.getProperty("graft.displayLock"));
+	static long paceSafety = 700000L;
+	private static long paceWorkStart;
+	private static final long[] paceWork = new long[16];
+	private static int paceWorkAt;
+	static int ftLocked;
+
+	/** Called by Win.sync; true = the wait for this frame was done here. */
+	static boolean paceLimiter(int fps) {
+		paceWorkStart = 0L;
+		if (!paceLock || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L) {
+			return false;
+		}
+		long period = pacePeriod, refresh = 1000000000L / period, v = paceVsync, now = System.nanoTime();
+		if (fps < refresh || fps > refresh + refresh / 4L || now - v > 250000000L || v - now > period) {
+			return false;
+		}
+		long work = 0L;
+		for (int i = 0; i < paceWork.length; i++) {
+			work = Math.max(work, paceWork[i]);
+		}
+		work = Math.min(work, period - 1000000L);
+		// The first hand-over point this frame can still make, and the latest moment to start for it.
+		long point = v + paceBoundary + Math.floorDiv(now + work + paceSafety - v - paceBoundary + period - 1L, period) * period;
+		long start = point - paceSafety - work;
+		while (start - System.nanoTime() > 1500000L) {
+			try {
+				Thread.sleep(1);
+			} catch (InterruptedException e) {
+				break;
+			}
+		}
+		while (start - System.nanoTime() > 0L) {
+			Thread.yield();
+		}
+		paceWorkStart = System.nanoTime();
+		ftLocked++;
+		return true;
+	}
+
 	private static boolean presentDue(long now) {
 		if (vsync || !PRESENT_PACING) {
 			return true;
@@ -458,6 +505,10 @@ public final class MGL {
 			}
 			presentInterval = 1005000000L / fps; // half a percent slower than the display, so no frame ever queues
 			pacePeriod = 1000000000L / fps;
+		}
+		if (paceWorkStart != 0L) {
+			paceWork[paceWorkAt++ & 15] = now - paceWorkStart; // how long this frame's work took after the limiter let it go
+			paceWorkStart = 0L;
 		}
 		paceGap2 = paceGap1;
 		paceGap1 = paceGap0;
@@ -4263,7 +4314,8 @@ public final class MGL {
 					+ " pacing=" + (PRESENT_PACING && !vsync) + " shown=" + (ftPresented - ftPresentedStart) + " frames"
 					+ " background=" + ftInactive + " frames" // lunar-perf: frames drawn while the window was not in front
 					+ " display-locked=" + (paceSync == 1) + " (off the display clock: " + ftUnsynced + " frames, held: " + ftHeld
-					+ ", dropped for a newer one: " + ftNewer + ", refreshes with nothing new: " + ftMissed + ")";
+					+ ", dropped for a newer one: " + ftNewer + ", refreshes with nothing new: " + ftMissed
+					+ ", limiter on the display clock: " + ftLocked + " frames)";
 				ftData = null;
 				Thread w = new Thread(() -> ftWrite(data, n, file, head), "Graft frame-time report"); // a lambda: no new class file
 				w.setDaemon(true);
@@ -4271,7 +4323,7 @@ public final class MGL {
 			}
 		} else if ((frameNumber & 31) == 0) {
 			try {
-				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing"); // lunar-perf: "<start us> <hold us> [0|1]", see paceDue
+				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing"); // lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us]", see paceDue and paceLimiter
 				if (tune.exists()) {
 					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
 					tune.delete();
@@ -4279,6 +4331,12 @@ public final class MGL {
 					paceHold = Math.max(0, Math.min(4000, Integer.parseInt(f[1]))) * 1000L;
 					if (f.length > 2) {
 						paceNewer = !"0".equals(f[2]);
+					}
+					if (f.length > 3) {
+						paceLock = !"0".equals(f[3]);
+					}
+					if (f.length > 4) {
+						paceSafety = Math.max(0, Math.min(4000, Integer.parseInt(f[4]))) * 1000L;
 					}
 				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
@@ -4296,7 +4354,7 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
-					ftHeld = ftNewer = ftMissed = ftUnsynced = 0; // lunar-perf
+					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftData = new long[FT_MAX * FT_COLS];
 				}
