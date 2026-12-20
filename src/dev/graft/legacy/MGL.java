@@ -872,6 +872,13 @@ public final class MGL {
 		// Above one per refresh the cost has to fit with room to spare, as before.
 		boolean up = k == 1 ? kmax >= 2 && 2L * (gridTmp[28] + gridTmp[28] / 8L + 200000L) <= period
 				: fit > k && (k + 1L) * cost <= period * 9L / 10L;
+		if (paceDispSync) {
+			// Display-synced: the typical frame's work (median of the last 32; the fourth longest is a game-tick frame, one
+			// in six at 120 fps, and kept the test above failing on and off, so the count never reached the step up: 15 s
+			// at one per refresh in a scene that ran two evenly when forced). Above two the GPU's run time has to fit too.
+			long cpu = gridTmp[16] + gridTmp[16] / 8L + 200000L;
+			up = k < kmax && (k + 1L) * cpu <= period && (k == 1 || (k + 1L) * (gpuRun + gpuRun / 8L) <= period * 9L / 10L);
+		}
 		if (up) {
 			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted for a while
 				gridUp = gridWin = gridWinOver = 0;
@@ -904,11 +911,8 @@ public final class MGL {
 			return;
 		}
 		long step = period / k;
-		if (gridStart != 0L) {
+		if (gridStart != 0L && !paceDispSync) {
 			gridWin++;
-			// Without the wait for a drawable: display-synced, the shown frame waits for one until the refresh (about the
-			// lead, 2 to 3 ms) every time; counted in, half the frames were "late" and automatic mode stepped down to
-			// nothing within 64 frames although two per refresh ran evenly when forced.
 			if (end - gridStart - paceDrawWait > step) {
 				ftGridOver++; // this frame took longer than its step
 				gridWinOver++;
@@ -954,6 +958,18 @@ public final class MGL {
 		gridShow = Math.floorMod(place, (long)k) == 0L && now - gridShownAt > period / 2L;
 		if (gridShow) {
 			gridShownAt = now;
+			if (paceDispSync) {
+				// Display-synced, the evidence for a step down is the shown frame alone: it started more than a millisecond
+				// after its place (the frame before it ran into it), so its game time is off and its hand-over may miss
+				// the refresh. A frame that only fills the step between two shown ones may run long: the shown frame
+				// waits for its drawable until the refresh anyway. With every frame's length counted, automatic mode left
+				// two per refresh within seconds of reaching it (119.6 fps over 15 s where forced two ran at 238.8).
+				gridWin++;
+				if (now - (base + place * step) > 1000000L) {
+					ftGridOver++;
+					gridWinOver++;
+				}
+			}
 		}
 		ftGrid++;
 	}
