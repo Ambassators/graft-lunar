@@ -325,6 +325,14 @@ public final class MGL {
 				if (v != null) {
 					retinaOn = "true".equalsIgnoreCase(v.trim());
 				}
+				v = p.getProperty("frameBlend"); // lunar-blend
+				if (v != null) {
+					blendOn = "true".equalsIgnoreCase(v.trim());
+				}
+				v = p.getProperty("displayLock"); // lunar-perf: see paceLimiter
+				if (v != null) {
+					paceLock = "true".equalsIgnoreCase(v.trim());
+				}
 			}
 			if (!retinaOn) {
 				retinaScale = 1;
@@ -494,8 +502,9 @@ public final class MGL {
 	// the refresh rate and 1.25 times it, the limiter waits on the display's clock instead of its own: each frame is
 	// started so that it ends just before the display takes one (start = hand-over point - longest of the last 16
 	// frames' work - 0.7 ms). Every refresh then gets exactly one frame, the same age each time. Limits further away
-	// (or unlimited) keep the ordinary limiter. -Dgraft.displayLock=false or the live file turns it off.
-	static boolean paceLock = !"false".equals(System.getProperty("graft.displayLock"));
+	// (or unlimited) keep the ordinary limiter. Off by default (the frame counter then reads the refresh rate, not the
+	// limit): displayLock=true in config/graft.properties, -Dgraft.displayLock=true or the live file turns it on.
+	static boolean paceLock = "true".equals(System.getProperty("graft.displayLock")); // off unless asked for
 	static long paceSafety = 700000L;
 	private static long paceWorkStart;
 	private static final long[] paceWork = new long[16];
@@ -649,6 +658,91 @@ public final class MGL {
 		return e == 0 ? m / 32f / 16384f : (1 + m / 32f) * (float)Math.pow(2, e - 15);
 	}
 
+	// lunar-blend: frame blending. A window shows one frame per display refresh, so with the game running faster than
+	// the display the frames in between were rendered and thrown away. With frameBlend=true in config/graft.properties
+	// (or -Dgraft.frameBlend=true) every finished frame is averaged into a second texture (a running mean: frame i is
+	// mixed in with weight 1/i) and that average is what goes to the display, so each refresh shows all the frames
+	// rendered since the last one. At or below the refresh rate there is one frame per refresh and nothing is blended.
+	// The weight is the pass's blend colour, so no shader constants are needed; the copy reads texels by position, so
+	// the average stays in the same row order as the frame and the ordinary present pass shows it.
+	static boolean blendOn = "true".equals(System.getProperty("graft.frameBlend"));
+	private static long blendPipe, blendTex;
+	private static int blendW, blendH, blendCount, blendFailed;
+	static int ftBlended;
+	private static final String BLEND_SRC = "#include <metal_stdlib>\nusing namespace metal;\n"
+		+ "struct GbOut { float4 pos [[position]]; };\n"
+		+ "vertex GbOut gbvert(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); GbOut o; "
+		+ "o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o; }\n"
+		+ "fragment float4 gbfrag(GbOut in [[stage_in]], texture2d<float> t [[texture(0)]]) { "
+		+ "return float4(t.read(uint2(in.pos.xy)).rgb, 1.0); }\n";
+
+	/** Mixes the finished frame into the running average; returns the texture to show (the frame itself if alone). */
+	private static long blendFrame(boolean due) {
+		if (!blendOn || vsync || !PRESENT_PACING || blendFailed != 0) {
+			blendCount = 0;
+			return defColor;
+		}
+		int n = ++blendCount;
+		if (due) {
+			blendCount = 0;
+			if (n == 1) {
+				return defColor; // the only frame since the last refresh
+			}
+		}
+		try {
+			if (blendPipe == 0L) {
+				ByteBuffer err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
+				long lib = objc_msgSend(device, sel("newLibraryWithSource:options:error:"), nsString(BLEND_SRC), 0L, Objc.address(err));
+				if (lib == 0L) {
+					throw new IllegalStateException("blend shader: " + string(send(err.getLong(0), "localizedDescription")));
+				}
+				long pd = send(send(cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
+				send(pd, "setVertexFunction:", send(lib, "newFunctionWithName:", nsString("gbvert")));
+				send(pd, "setFragmentFunction:", send(lib, "newFunctionWithName:", nsString("gbfrag")));
+				long ca = attachment(pd);
+				send(ca, "setPixelFormat:", BGRA8);
+				send(ca, "setBlendingEnabled:", 1L);
+				send(ca, "setSourceRGBBlendFactor:", 11L); // blend colour
+				send(ca, "setDestinationRGBBlendFactor:", 12L); // one minus blend colour
+				send(ca, "setSourceAlphaBlendFactor:", 1L);
+				send(ca, "setDestinationAlphaBlendFactor:", 0L);
+				blendPipe = newPipeline(pd);
+				if (blendPipe == 0L) {
+					throw new IllegalStateException("blend pipeline");
+				}
+			}
+			if (blendTex == 0L || blendW != defW || blendH != defH) {
+				if (blendTex != 0L) {
+					send(blendTex, "release");
+				}
+				blendTex = newTexture(defW, defH, 1, BGRA8);
+				blendW = defW;
+				blendH = defH;
+				n = 1; // the old average was another size
+			}
+			long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+			long ca = attachment(rpd);
+			send(ca, "setTexture:", blendTex);
+			send(ca, "setLoadAction:", n == 1 ? 0L : 1L); // the first frame replaces the average, later ones mix into it
+			send(ca, "setStoreAction:", 1L);
+			long e = send(cmd, "renderCommandEncoderWithDescriptor:", rpd);
+			objc_msgSend(e, S_RENDER_PIPELINE, blendPipe);
+			float w = 1f / Math.min(n, 16);
+			objc_msgSend(e, sel("setBlendColorRed:green:blue:alpha:"), w, w, w); // alpha is not used by the blend factors
+			objc_msgSend(e, S_FTEX, defColor, 0L);
+			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
+			send(e, "endEncoding");
+			if (n > 1) {
+				ftBlended++;
+			}
+			return blendTex;
+		} catch (Throwable t) {
+			blendFailed = 1;
+			LOG.warn("Graft: frame blending switched off", t);
+			return defColor;
+		}
+	}
+
 	static void present() {
 		flushBatch();
 		if (layer == 0L) {
@@ -658,7 +752,9 @@ public final class MGL {
 		cmd();
 		endEncoders();
 		long ftT0 = System.nanoTime(); // lunar-perf: frame-time recorder (three clock reads a frame)
-		long drawable = presentDue(ftT0) ? send(layer, "nextDrawable") : 0L; // lunar-perf: see presentDue
+		boolean due = presentDue(ftT0); // lunar-perf: see presentDue
+		long shown = blendFrame(due); // lunar-blend
+		long drawable = due ? send(layer, "nextDrawable") : 0L;
 		long ftT1 = System.nanoTime(); // lunar-perf
 		if (drawable != 0L) {
 			ftPresented++; // lunar-perf
@@ -669,7 +765,7 @@ public final class MGL {
 			send(ca, "setStoreAction:", 1L);
 			long e = send(cmd, "renderCommandEncoderWithDescriptor:", rpd);
 			objc_msgSend(e, S_RENDER_PIPELINE, presentPipe);
-			objc_msgSend(e, S_FTEX, defColor, 0L);
+			objc_msgSend(e, S_FTEX, shown, 0L);
 			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
 			send(e, "endEncoding");
 			send(cmd, "presentDrawable:", drawable);
@@ -4365,7 +4461,8 @@ public final class MGL {
 					+ " background=" + ftInactive + " frames" // lunar-perf: frames drawn while the window was not in front
 					+ " display-locked=" + (paceSync == 1) + " (off the display clock: " + ftUnsynced + " frames, held: " + ftHeld
 					+ ", dropped for a newer one: " + ftNewer + ", refreshes with nothing new: " + ftMissed
-					+ ", limiter on the display clock: " + ftLocked + " frames)";
+					+ ", limiter on the display clock: " + ftLocked + " frames)"
+					+ " frame-blend=" + (blendOn && blendFailed == 0) + " (frames mixed into a shown one: " + ftBlended + ")";
 				ftData = null;
 				Thread w = new Thread(() -> ftWrite(data, n, file, head), "Graft frame-time report"); // a lambda: no new class file
 				w.setDaemon(true);
@@ -4404,7 +4501,7 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
-					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = 0; // lunar-perf
+					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftData = new long[FT_MAX * FT_COLS];
 				}

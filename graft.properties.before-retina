@@ -1,0 +1,3 @@
+#Graft: renderScale = world resolution in percent (50-100), upscaled with MetalFX
+#Sun Dec 20 00:20:12 CST 2026
+renderScale=100
