@@ -397,7 +397,14 @@ public final class MGL {
 	// lunar-pace: paceDispSync = presents go through the display-synced path (as with vsync on) while the game loop stays
 	// free: only the one frame per refresh that is handed over touches a drawable. paceDrawables forces 2 or 3 drawables.
 	// Live: fields 10 and 11 of the pacing file; presentSync in config/graft.properties, -Dgraft.presentSync.
-	static boolean paceDispSync = "true".equals(System.getProperty("graft.presentSync"));
+	// On by default since the recorder reads when a frame really appeared on screen (Pt, the display's report for each
+	// drawable): with display sync off macOS showed the frames in bunches whatever the game did, two in one refresh and
+	// then nothing for two to four (15 s, 3600x2200, no limit: 498 of 1096 frames one refresh after the one before, 361
+	// in the same refresh, 237 two to four later), and on some days the display's refresh times themselves came at
+	// irregular moments, which took the frame grid's clock away (game-time steps off: 695 of 1430). Display-synced, same
+	// scene: 1194 of 1196 one refresh apart with the grid at two per refresh, 238.8 fps; 1426 of 1432 without the grid.
+	// The earlier comparison that found this path worse looked only at the game's side.
+	static boolean paceDispSync = !"false".equals(System.getProperty("graft.presentSync"));
 	static int paceDrawables;
 
 	private static void layerMode() {
@@ -414,7 +421,7 @@ public final class MGL {
 	private static final int DRAWABLES = Integer.getInteger("graft.drawables", 0);
 
 	private static long drawables() {
-		return paceDrawables == 2 || paceDrawables == 3 ? paceDrawables : DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync || !PRESENT_PACING ? 2L : 3L;
+		return paceDrawables == 2 || paceDrawables == 3 ? paceDrawables : DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync || paceDispSync || !PRESENT_PACING ? 2L : 3L;
 	}
 
 	// lunar-perf: present pacing. A window on macOS is composited once per display refresh, so with vsync off every
@@ -899,7 +906,10 @@ public final class MGL {
 		long step = period / k;
 		if (gridStart != 0L) {
 			gridWin++;
-			if (end - gridStart > step) {
+			// Without the wait for a drawable: display-synced, the shown frame waits for one until the refresh (about the
+			// lead, 2 to 3 ms) every time; counted in, half the frames were "late" and automatic mode stepped down to
+			// nothing within 64 frames although two per refresh ran evenly when forced.
+			if (end - gridStart - paceDrawWait > step) {
 				ftGridOver++; // this frame took longer than its step
 				gridWinOver++;
 			}
