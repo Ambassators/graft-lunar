@@ -763,7 +763,7 @@ public final class MGL {
 	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 1)));
 	static int gridMax = Math.max(1, Math.min(8, Integer.getInteger("graft.frameGridMax", 8))); // most frames per refresh in automatic mode
 	static int gridBudget = 100; // percent of the refresh interval the frames may fill (live tuning only)
-	private static int gridK, gridUp, gridUpNeed = 480, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver;
+	private static int gridK, gridUp, gridUpNeed = 480, gridCalm, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver;
 	private static long gridStart, gridLead = 3000000L, paceBegan, gridCpuLast, gridShownAt;
 	private static boolean gridFront = true, gridDropped, gridShow;
 	static boolean gridSlot = !"false".equals(System.getProperty("graft.frameGridSlot")); // see paceDue; live: field 14 of the pacing file
@@ -779,7 +779,7 @@ public final class MGL {
 	}
 
 	static void gridReset() {
-		gridK = gridUp = gridWin = gridWinOver = 0;
+		gridK = gridUp = gridWin = gridWinOver = gridCalm = 0;
 		gridUpNeed = 480;
 		gridDropped = false;
 	}
@@ -841,11 +841,18 @@ public final class MGL {
 			boolean down = gridWinOver >= 7;
 			gridWin = gridWinOver = 0;
 			if (down) {
-				gridUp = 0;
+				gridUp = gridCalm = 0;
 				gridUpNeed = Math.min(gridUpNeed * 2, 20000);
 				gridDropped = true;
 				ftGridDrops++;
 				return k - 1;
+			}
+			// The wait before the next step up doubles with every step down and would otherwise only ever grow: every
+			// display sleep costs one step down, so after a few in a long session the game sat at one per refresh for
+			// minutes. 150 windows (9600 frames) without a step down halve it again, down to the starting value.
+			if (++gridCalm >= 150) {
+				gridCalm = 0;
+				gridUpNeed = Math.max(480, gridUpNeed / 2);
 			}
 		}
 		// From one frame per refresh the step to two is a trial on the render thread's own work alone. The GPU's run time
