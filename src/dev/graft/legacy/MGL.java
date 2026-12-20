@@ -812,6 +812,13 @@ public final class MGL {
 		if (k == 0 && gpuRun == 0L && !gpuKeysBad) {
 			return 0; // no GPU times yet
 		}
+		boolean pinned = k == 0 && fit < 1 && gridTmp[28] + gridTmp[28] / 8L + 200000L <= period;
+		if (pinned) {
+			// Without the grid the game can lock at one frame per refresh with every frame waiting a whole refresh for
+			// its drawable; the GPU run then reads a refresh interval whatever the frame costs. The render thread's
+			// work fits, so start at one per refresh: on the grid the GPU run is true again and the steps up follow.
+			fit = 1;
+		}
 		if (k == 0) {
 			// Start once the game has been eligible for a while: at the limit's own number (245 on 120 Hz: 2), without a
 			// limit at what the cost allows; one per refresh after the grid had to give up.
@@ -822,7 +829,7 @@ public final class MGL {
 				return 0;
 			}
 			gridUp = gridWin = gridWinOver = 0;
-			return gridDropped ? 1 : limited ? kmax : fit;
+			return gridDropped || pinned ? 1 : limited ? kmax : fit;
 		}
 		if (k > kmax) {
 			gridUp = gridWin = gridWinOver = 0;
@@ -1162,7 +1169,10 @@ public final class MGL {
 			splitTrack(pc, ftT2, ftRow);
 		}
 		if (drawable != 0L && gridStart != 0L) {
-			gridWork[gridWorkAt++ & 15] = ftT2 - gridStart; // lunar-pace: the shown frame's work, for gridWait
+			// lunar-pace: the shown frame's work, for gridWait. Without the wait in nextDrawable: counted in, one blocked
+			// call made the lead a whole refresh interval, the hand-over then came after the refresh, where nextDrawable
+			// blocks every time, and the game stayed at one frame per refresh (measured: 120 fps, nextDrawable 90%).
+			gridWork[gridWorkAt++ & 15] = ftT0 - gridStart + (ftT2 - ftT1);
 		}
 		long gridFrom = gridStart != 0L ? gridStart : paceBegan; // lunar-pace: this frame's own work, for gridPick
 		gridCpuLast = gridFrom == 0L ? 0L : ftT0 - gridFrom + (ftT2 - ftT1);
