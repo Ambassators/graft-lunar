@@ -334,6 +334,110 @@ public final class MGL {
 	private static long presentDueAt, presentInterval, presentIntervalReadAt;
 	static int ftPresented, ftPresentedStart, ftInactive;
 
+	// lunar-perf: display-locked pacing. The fixed schedule above ran on its own clock, so against the display it
+	// drifted: measured in a stand-alone window (130 frames a second on a 120 Hz panel) frames reached the screen
+	// 15 to 34 ms after they were finished and about two refreshes a second showed no new frame, which is the
+	// "lagging forward" judder. The window server takes whatever was handed over by about half a millisecond after
+	// a refresh, so frames are now handed over once per refresh interval, counted from the display's own refresh
+	// time (NSScreen.lastDisplayUpdateTimestamp, macOS 12+): same test, 18 to 24 ms and almost no empty refreshes.
+	// A frame that ends in the 1.2 ms around that moment is held until it is past (it would land in either refresh).
+	// The fixed schedule stays as the fallback when the refresh time cannot be read.
+	private static long paceScreen, paceProc, paceKeyTs, paceKeyUp; // retained Objective-C objects
+	private static int paceSync; // 0 = not tried yet, 1 = refresh times available, -1 = not available
+	private static long paceOffset, paceVsync, paceVsyncReadAt, paceSlot = Long.MIN_VALUE / 2, paceLastFrame, paceGap0, paceGap1, paceGap2;
+	private static long pacePeriod = 8333333L;
+	static long paceBoundary = -200000L, paceHold = 1200000L; // ns: where a refresh interval starts, how long after that a frame is held
+	static boolean paceNewer = !"false".equals(System.getProperty("graft.presentNewest"));
+	static int ftHeld, ftNewer, ftMissed, ftUnsynced;
+
+	// A double-valued property read through key-value coding (Graft's native calls cannot return a double).
+	private static double paceDouble(long obj, long key) {
+		long num = send(obj, "valueForKey:", key);
+		if (num == 0L) {
+			return 0.0;
+		}
+		String v = string(send(num, "stringValue"));
+		return v == null || v.isEmpty() ? 0.0 : Double.parseDouble(v);
+	}
+
+	private static void paceSetup(long screen) {
+		if (paceSync < 0) {
+			return;
+		}
+		if (paceKeyTs == 0L) {
+			paceKeyTs = send(nsString("lastDisplayUpdateTimestamp"), "retain");
+			paceKeyUp = send(nsString("systemUptime"), "retain");
+			paceProc = send(cls("NSProcessInfo"), "processInfo");
+		}
+		if (screen == 0L || paceProc == 0L || (send(screen, "respondsToSelector:", sel("lastDisplayUpdateTimestamp")) & 0xFFL) == 0L) {
+			paceSync = -1;
+			return;
+		}
+		if (screen != paceScreen) {
+			send(screen, "retain");
+			if (paceScreen != 0L) {
+				send(paceScreen, "release");
+			}
+			paceScreen = screen;
+		}
+		// The refresh time is in seconds since boot; find what System.nanoTime read at the same moment.
+		long best = Long.MAX_VALUE, offset = 0L;
+		for (int i = 0; i < 3; i++) {
+			long a = System.nanoTime();
+			double up = paceDouble(paceProc, paceKeyUp);
+			long b = System.nanoTime();
+			if (up > 0.0 && b - a < best) {
+				best = b - a;
+				offset = a + (b - a) / 2L - (long)(up * 1e9);
+			}
+		}
+		if (best == Long.MAX_VALUE) {
+			paceSync = -1;
+			return;
+		}
+		paceOffset = offset;
+		paceSync = 1;
+	}
+
+	// 1 = hand this frame to the display, 0 = drop it, -1 = no usable refresh time (use the fixed schedule).
+	private static int paceDue(long now) {
+		if (paceVsync == 0L || now - paceVsyncReadAt > 3000000L) {
+			paceVsyncReadAt = now;
+			double ts = paceDouble(paceScreen, paceKeyTs);
+			long v = ts <= 0.0 ? 0L : (long)(ts * 1e9) + paceOffset;
+			if (v != 0L && paceVsync != 0L && v - paceVsync > pacePeriod * 3L / 2L && v - paceVsync < pacePeriod * 6L) {
+				ftMissed += (int)((v - paceVsync + pacePeriod / 2L) / pacePeriod) - 1; // refreshes that showed nothing new
+			}
+			paceVsync = v;
+		}
+		long v = paceVsync, period = pacePeriod;
+		if (v == 0L || now - v > 250000000L || v - now > period) {
+			return -1;
+		}
+		long start = v + paceBoundary + Math.floorDiv(now - v - paceBoundary, period) * period; // this frame's refresh interval
+		if (start - paceSlot < period / 2L) {
+			return 0; // that refresh already has its frame
+		}
+		long phase = now - start;
+		if (paceNewer) {
+			long next = Math.max(paceGap0, Math.max(paceGap1, paceGap2));
+			next += next / 4L + 300000L;
+			if (phase + next < period - 1000000L) {
+				ftNewer++; // the game is fast enough to finish a newer frame in time for the same refresh
+				return 0;
+			}
+		}
+		if (phase < paceHold) {
+			long until = start + paceHold;
+			while (System.nanoTime() < until) {
+				// under 1.2 ms, a few times a second at most
+			}
+			ftHeld++;
+		}
+		paceSlot = start;
+		return 1;
+	}
+
 	private static boolean presentDue(long now) {
 		if (vsync || !PRESENT_PACING) {
 			return true;
@@ -344,19 +448,37 @@ public final class MGL {
 			try {
 				long screen = send(cls("NSScreen"), "mainScreen");
 				fps = screen == 0L ? 0L : send(screen, "maximumFramesPerSecond");
+				paceSetup(screen);
 			} catch (Throwable t) {
 				fps = 0L;
+				paceSync = -1;
 			}
 			if (fps < 24L || fps > 1000L) {
 				fps = 60L;
 			}
 			presentInterval = 1005000000L / fps; // half a percent slower than the display, so no frame ever queues
+			pacePeriod = 1000000000L / fps;
+		}
+		paceGap2 = paceGap1;
+		paceGap1 = paceGap0;
+		paceGap0 = now - paceLastFrame;
+		paceLastFrame = now;
+		if (paceSync == 1) {
+			try {
+				int due = paceDue(now);
+				if (due >= 0) {
+					return due == 1;
+				}
+			} catch (Throwable t) {
+				paceSync = -1;
+			}
 		}
 		if (now < presentDueAt) {
 			return false;
 		}
 		// A fixed schedule keeps the shown rate at the refresh rate whatever the game's own frame rate is.
 		presentDueAt = now - presentDueAt > presentInterval ? now + presentInterval : presentDueAt + presentInterval;
+		ftUnsynced++;
 		return true;
 	}
 
@@ -4139,7 +4261,9 @@ public final class MGL {
 				final int n = ftCount, file = ftFiles++;
 				final String head = "vsync=" + vsync + " drawables=" + drawables() + " target=" + defW + "x" + defH
 					+ " pacing=" + (PRESENT_PACING && !vsync) + " shown=" + (ftPresented - ftPresentedStart) + " frames"
-					+ " background=" + ftInactive + " frames"; // lunar-perf: frames drawn while the window was not in front
+					+ " background=" + ftInactive + " frames" // lunar-perf: frames drawn while the window was not in front
+					+ " display-locked=" + (paceSync == 1) + " (off the display clock: " + ftUnsynced + " frames, held: " + ftHeld
+					+ ", dropped for a newer one: " + ftNewer + ", refreshes with nothing new: " + ftMissed + ")";
 				ftData = null;
 				Thread w = new Thread(() -> ftWrite(data, n, file, head), "Graft frame-time report"); // a lambda: no new class file
 				w.setDaemon(true);
@@ -4147,6 +4271,16 @@ public final class MGL {
 			}
 		} else if ((frameNumber & 31) == 0) {
 			try {
+				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing"); // lunar-perf: "<start us> <hold us> [0|1]", see paceDue
+				if (tune.exists()) {
+					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
+					tune.delete();
+					paceBoundary = Math.max(-4000, Math.min(4000, Integer.parseInt(f[0]))) * 1000L;
+					paceHold = Math.max(0, Math.min(4000, Integer.parseInt(f[1]))) * 1000L;
+					if (f.length > 2) {
+						paceNewer = !"0".equals(f[2]);
+					}
+				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
 				if (req.exists()) {
 					int secs = 30;
@@ -4162,6 +4296,7 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
+					ftHeld = ftNewer = ftMissed = ftUnsynced = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftData = new long[FT_MAX * FT_COLS];
 				}
