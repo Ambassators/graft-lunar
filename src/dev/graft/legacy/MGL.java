@@ -848,8 +848,13 @@ public final class MGL {
 				return k - 1;
 			}
 		}
-		if (fit > k && (k + 1L) * cost <= period * 9L / 10L) {
-			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted, with room to spare, for a while
+		// Going up is a trial once the cost fits at all, not only with room to spare: the GPU's run time read at k frames
+		// per refresh is longer than it will be at k + 1, because the GPU clocks down under a light load (measured in
+		// game, same view at 3600x2200: 3.4-4.5 ms at one per refresh, 2.9 ms at two). With the spare room asked for, a
+		// game that had stepped down during a world load stayed at one per refresh (120 fps with a 245 limit) although
+		// two ran without a single late frame. The evidence rule above takes a failed trial back, more slowly each time.
+		if (fit > k) {
+			if (++gridUp >= gridUpNeed) { // up one step when the cost has fitted for a while
 				gridUp = gridWin = gridWinOver = 0;
 				return k + 1;
 			}
