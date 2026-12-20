@@ -30,7 +30,38 @@ public final class Win {
 		Objc.initAppKit();
 		MGL.setLayer(Objc.winCreate(width, height, title, !BENCH)); // dev benchmarks never take focus
 		created = true;
+		quitHook();
 		pump();
+	}
+
+	private static volatile boolean quitAsked;
+
+	/**
+	 * lunar-quit: a quit request (Cmd+Q, the menu, the Dock) becomes a close request the game acts on from its own
+	 * thread; see native/graftpt.m for the deadlock it ended in. Without that library, AWT's quit handler does the same.
+	 */
+	private static void quitHook() {
+		if (BENCH || Pt.quitHook()) {
+			return;
+		}
+		try {
+			Class<?> handler = Class.forName("java.awt.desktop.QuitHandler");
+			final java.lang.reflect.Method cancel = Class.forName("java.awt.desktop.QuitResponse").getMethod("cancelQuit");
+			Object proxy = java.lang.reflect.Proxy.newProxyInstance(Win.class.getClassLoader(), new Class<?>[] {handler},
+					(self, method, args) -> {
+						if ("handleQuitRequestWith".equals(method.getName())) {
+							quitAsked = true;
+							cancel.invoke(args[1]);
+							return null;
+						}
+						return "equals".equals(method.getName()) ? (Object)(self == args[0])
+								: "hashCode".equals(method.getName()) ? (Object)System.identityHashCode(self) : "Graft quit handler";
+					});
+			Class<?> desktop = Class.forName("java.awt.Desktop");
+			desktop.getMethod("setQuitHandler", handler).invoke(desktop.getMethod("getDesktop").invoke(null), proxy);
+		} catch (Throwable t) {
+			MGL.LOG.warn("Graft: no quit handler, Cmd+Q may hang the game: {}", t.toString());
+		}
 	}
 
 	public static void create(PixelFormat format) {
@@ -131,12 +162,16 @@ public final class Win {
 	}
 
 	public static boolean isCloseRequested() {
-		return created && Objc.winCloseRequested();
+		return created && (Objc.winCloseRequested() || quitAsked || Pt.quitAsked());
 	}
 
 	public static DisplayMode getDesktopDisplayMode() {
 		Objc.winSize(size);
-		return new DisplayMode(Math.max(1, size[2]), Math.max(1, size[3]));
+		// lunar-retina: in real pixels with retina=true, like the window's own size. OptiFine offers GUI scales up to
+		// what the largest display mode holds (width / 320, height / 240): told the screen in points it stopped at 4x
+		// on an 1800x1169 screen, while the game drew 3600x2200 where Large (3x) is tiny and Auto is 9x.
+		int scale = MGL.pixelScale();
+		return new DisplayMode(Math.max(1, size[2] * scale), Math.max(1, size[3] * scale));
 	}
 
 	public static DisplayMode[] getAvailableDisplayModes() {

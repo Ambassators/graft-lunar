@@ -19,6 +19,28 @@ final class Pt {
 
 	private static native int drain(long[] out);
 
+	private static native boolean quitHook0();
+
+	private static native boolean quitAsked0();
+
+	private static boolean quitHooked;
+
+	/** lunar-quit (see native/graftpt.m): from now on a quit request only raises the flag quitAsked() reads. */
+	static boolean quitHook() {
+		if (!quitHooked && ready()) {
+			try {
+				quitHooked = quitHook0();
+			} catch (Throwable t) {
+				MGL.LOG.warn("Graft: quit hook not available: {}", t.toString());
+			}
+		}
+		return quitHooked;
+	}
+
+	static boolean quitAsked() {
+		return quitHooked && quitAsked0();
+	}
+
 	static boolean ready() {
 		if (state == 0) {
 			try (InputStream in = Pt.class.getResourceAsStream("/natives/libgraftpt.dylib")) {
@@ -38,7 +60,7 @@ final class Pt {
 				state = 1;
 			} catch (Throwable t) {
 				state = 2;
-				MGL.LOG.warn("Graft: on-screen times not available: {}", t.toString());
+				MGL.LOG.warn("Graft: libgraftpt not loaded (no on-screen times, quit handled in Java): {}", t.toString());
 			}
 		}
 		return state == 1;
