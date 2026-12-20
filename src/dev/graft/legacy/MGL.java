@@ -1185,6 +1185,9 @@ public final class MGL {
 			objc_msgSend(e, S_FTEX, shown, 0L);
 			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
 			send(e, "endEncoding");
+			if (ftData != null) {
+				Pt.mark(drawable, (long)ftFiles << 32 | ftCount); // lunar-pace: when it really appears on screen
+			}
 			send(pc, "presentDrawable:", drawable);
 		}
 		send(pc, "commit");
@@ -5007,6 +5010,7 @@ public final class MGL {
 					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = ftGridDrops = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftX = new long[FT_MAX * FTX_COLS]; // lunar-pace
+					Pt.ready();
 					ftData = new long[FT_MAX * FT_COLS];
 				}
 			} catch (Throwable t) {
@@ -5196,7 +5200,77 @@ public final class MGL {
 		return String.format("%.1f", micros / 1e6);
 	}
 
+	/**
+	 * lunar-pace: what was really on screen, from the display's report for each presented drawable (on[i]: nanoseconds,
+	 * -1 never shown, 0 no report). The game-time steps above say how even the frames were made; this says how even they
+	 * were shown. Package-visible for the tests.
+	 */
+	static String ftScreenReport(long[] x, long[] on, int n, long period) {
+		StringBuilder b = new StringBuilder("\non screen (the display's report for each frame handed to it):\n");
+		long[] lat = new long[n], gap = new long[n];
+		int lats = 0, gaps = 0, handed = 0, never = 0, silent = 0, judder = 0, compared = 0;
+		int[] mult = new int[6];
+		long lastOn = 0L, lastGame = 0L;
+		for (int i = 0; i < n; i++) {
+			int q = i * FTX_COLS;
+			if ((x[q + 3] & 1L) == 0L) {
+				continue;
+			}
+			handed++;
+			if (on[i] == 0L) {
+				silent++;
+				continue;
+			}
+			if (on[i] < 0L) {
+				never++;
+				continue;
+			}
+			lat[lats++] = on[i] - x[q + 1];
+			long game = x[q + 15];
+			if (lastOn != 0L) {
+				long s = on[i] - lastOn;
+				gap[gaps++] = s;
+				mult[(int)Math.min(5L, Math.max(0L, (s + period / 2L) / period))]++;
+				if (game != 0L && lastGame != 0L) {
+					compared++;
+					if (Math.abs(s - (game - lastGame)) > period / 2L) {
+						judder++; // shown a refresh earlier or later than its place in game time
+					}
+				}
+			}
+			lastOn = on[i];
+			lastGame = game;
+		}
+		b.append(String.format("handed over: %d, appeared: %d, never shown (replaced before a refresh): %d, no report: %d%n", handed, lats, never, silent));
+		b.append("hand-over to on screen: ").append(ftPct(lat, lats, "ms")).append('\n');
+		b.append("time on screen between consecutive frames: ").append(ftPct(gap, gaps, "ms")).append('\n');
+		b.append(String.format("the same in refresh intervals (%.2f ms): same refresh %d, one %d, two %d, three %d, four %d, more %d%n", period / 1e6, mult[0], mult[1], mult[2],
+			mult[3], mult[4], mult[5]));
+		b.append(String.format("shown at least half a refresh away from its game-time step: %d of %d%n", judder, compared));
+		return b.toString();
+	}
+
 	private static void ftWrite(long[] d, long[] x, int n, int file, String head, long period, long boundary) {
+		long[] on = null; // lunar-pace: on-screen times, see Pt
+		if (x != null) {
+			try {
+				Thread.sleep(300L); // the last frames' reports
+				long[] pairs = new long[2 * 16384];
+				int got = Pt.read(pairs);
+				if (got > 0) {
+					on = new long[n];
+					for (int i = 0; i < got; i++) {
+						long tag = pairs[2 * i];
+						int row = (int)tag;
+						if (tag >>> 32 == file && row >= 0 && row < n) {
+							on[row] = pairs[2 * i + 1];
+						}
+					}
+				}
+			} catch (Throwable t) {
+				on = null;
+			}
+		}
 		try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File("/tmp/graft-trace", "frametime-" + file + ".txt"))) {
 			String report;
 			try {
@@ -5204,6 +5278,9 @@ public final class MGL {
 				if (x != null) { // lunar-pace
 					int at = report.indexOf("\nhistogram");
 					String pace = ftPaceReport(d, x, n, period, boundary);
+					if (on != null) {
+						pace += ftScreenReport(x, on, n, period);
+					}
 					report = at < 0 ? report + pace : report.substring(0, at) + pace + report.substring(at);
 				}
 			} catch (Throwable t) {
@@ -5218,7 +5295,7 @@ public final class MGL {
 		}
 		try (java.io.PrintWriter w = new java.io.PrintWriter(new java.io.BufferedWriter(new java.io.FileWriter(new java.io.File("/tmp/graft-trace", "frametime-" + file + ".csv"))))) {
 			// lunar-pace: every frame, times in microseconds from the first frame's present start (empty = not known)
-			w.println("frame,interval,next,wait,draws,uploads,start,commit,end,flags,refresh,kstart,kend,gstart,gend,pkstart,pkend,pgstart,pgend,slept,delay,began");
+			w.println("frame,interval,next,wait,draws,uploads,start,commit,end,flags,refresh,kstart,kend,gstart,gend,pkstart,pkend,pgstart,pgend,slept,delay,began,onscreen");
 			long t0 = x[0];
 			StringBuilder b = new StringBuilder();
 			for (int i = 0; i < n; i++) {
@@ -5235,6 +5312,10 @@ public final class MGL {
 					} else if (v != 0L) {
 						b.append((v - t0) / 1000L);
 					}
+				}
+				b.append(',');
+				if (on != null && on[i] != 0L) {
+					b.append(on[i] < 0L ? -1L : (on[i] - t0) / 1000L);
 				}
 				w.println(b);
 			}

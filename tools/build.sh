@@ -26,4 +26,6 @@ find classes -name '*.class' -exec touch -t 198001010000.00 {} +
 rm -f graft-1.8.9-1.1.1-lunar.jar
 cp graft-1.8.9-1.1.1.orig.jar graft-1.8.9-1.1.1-lunar.jar
 (cd classes && zip -X -q ../graft-1.8.9-1.1.1-lunar.jar dev/graft/legacy/*.class)
+# The second native library (diagnostics, see native/graftpt.m), when it has been built.
+if [ -f natives/libgraftpt.dylib ]; then touch -t 198001010000.00 natives/libgraftpt.dylib; zip -X -q graft-1.8.9-1.1.1-lunar.jar natives/libgraftpt.dylib; fi
 echo "built: $(ls classes/dev/graft/legacy | wc -l | tr -d ' ') classes"
