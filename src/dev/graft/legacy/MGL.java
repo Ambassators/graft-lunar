@@ -346,6 +346,11 @@ public final class MGL {
 				if (v != null) {
 					paceGpu = "true".equalsIgnoreCase(v.trim());
 				}
+				v = p.getProperty("presentSync"); // lunar-pace: see paceDispSync
+				if (v != null && paceDispSync != "true".equalsIgnoreCase(v.trim())) {
+					paceDispSync = !paceDispSync;
+					layerMode();
+				}
 			}
 			if (!retinaOn) {
 				retinaScale = 1;
@@ -370,17 +375,26 @@ public final class MGL {
 		send(l, "setPixelFormat:", BGRA8);
 		send(l, "setFramebufferOnly:", 1L);
 		send(l, "setOpaque:", 1L);
-		send(l, "setMaximumDrawableCount:", drawables()); // lunar-perf: was always 2, see drawables()
-		send(l, "setDisplaySyncEnabled:", vsync ? 1L : 0L);
+		layerMode(); // lunar-perf: drawable count (was always 2, see drawables()) and display sync
 		defW = defH = -1;
 		syncDefault();
 	}
 
 	static void setVSync(boolean enabled) {
 		vsync = enabled;
+		layerMode(); // lunar-perf
+	}
+
+	// lunar-pace: paceDispSync = presents go through the display-synced path (as with vsync on) while the game loop stays
+	// free: only the one frame per refresh that is handed over touches a drawable. paceDrawables forces 2 or 3 drawables.
+	// Live: fields 10 and 11 of the pacing file; presentSync in config/graft.properties, -Dgraft.presentSync.
+	static boolean paceDispSync = "true".equals(System.getProperty("graft.presentSync"));
+	static int paceDrawables;
+
+	private static void layerMode() {
 		if (layer != 0L) {
-			send(layer, "setMaximumDrawableCount:", drawables()); // lunar-perf
-			send(layer, "setDisplaySyncEnabled:", enabled ? 1L : 0L);
+			send(layer, "setMaximumDrawableCount:", drawables());
+			send(layer, "setDisplaySyncEnabled:", vsync || paceDispSync ? 1L : 0L);
 		}
 	}
 
@@ -391,7 +405,7 @@ public final class MGL {
 	private static final int DRAWABLES = Integer.getInteger("graft.drawables", 0);
 
 	private static long drawables() {
-		return DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync || !PRESENT_PACING ? 2L : 3L;
+		return paceDrawables == 2 || paceDrawables == 3 ? paceDrawables : DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync || !PRESENT_PACING ? 2L : 3L;
 	}
 
 	// lunar-perf: present pacing. A window on macOS is composited once per display refresh, so with vsync off every
@@ -806,8 +820,8 @@ public final class MGL {
 		}
 		long base = v + paceBoundary - gridLead;
 		long start = base + Math.floorDiv(end - base + step - 1L, step) * step; // the first grid point from now on
-		if (gridStart != 0L && start - end > step - step / 12L) {
-			start -= step; // just late for its grid point: go at once rather than idle a whole step
+		if (gridStart != 0L && end - gridStart > step && end - (start - step) < step / 2L) {
+			start = end; // this frame ran past its grid point by less than half a step: go at once rather than idle a whole step
 		}
 		while (start - System.nanoTime() > 1500000L) {
 			try {
@@ -4786,7 +4800,7 @@ public final class MGL {
 					+ " gpu-aware=" + paceGpu + " (GPU delay estimate: " + gpuLat / 1000L + " us)"
 					+ " frame-grid=" + (gridMode == 0 ? "off" : gridMode == 1 ? "auto" : String.valueOf(gridMode)) + " (frames per refresh now: " + gridK
 					+ ", frames on the grid: " + ftGrid + ", longer than their step: " + ftGridOver + ", lead: " + gridLead / 1000L + " us)"
-					+ " frames-ahead=" + (frames - 1) + " own-present-buffer=" + paceSplit
+					+ " frames-ahead=" + (frames - 1) + " own-present-buffer=" + paceSplit + " present-sync=" + (vsync || paceDispSync)
 					+ " tuning=" + paceBoundary / 1000L + "/" + paceHold / 1000L + "/" + (paceNewer ? 1 : 0) + "/" + (paceLock ? 1 : 0) + "/" + paceSafety / 1000L;
 				ftData = null;
 				ftX = null;
@@ -4797,7 +4811,8 @@ public final class MGL {
 		} else if ((frameNumber & 31) == 0) {
 			try {
 				// lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us] [gpu-aware 0|1] [grid 0-8] [frames ahead 1-3]
-				// [own present buffer 0|1]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit
+				// [own present buffer 0|1] [display-synced presents 0|1] [drawables 0|2|3]", see paceDue, paceLimiter, paceGpu,
+				// gridMode, setFrames, paceSplit, paceDispSync
 				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing");
 				if (tune.exists()) {
 					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
@@ -4825,6 +4840,15 @@ public final class MGL {
 					}
 					if (f.length > 8) {
 						paceSplit = !"0".equals(f[8]);
+					}
+					if (f.length > 9) {
+						paceDispSync = !"0".equals(f[9]);
+					}
+					if (f.length > 10) {
+						paceDrawables = Integer.parseInt(f[10]);
+					}
+					if (f.length > 9) {
+						layerMode();
 					}
 				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
