@@ -935,7 +935,13 @@ public final class MGL {
 		// when the place it passed is the shown one and no frame started in it (a late frame is better than a refresh
 		// with nothing new), otherwise when it overran its own step by less than half a step.
 		long passed = start - step;
-		if (gridStart != 0L && (Math.floorMod(place - 1L, (long)k) == 0L ? gridStart < passed - step / 4L
+		// Display-synced, a frame in the shown place goes at once only while it can still be handed over around that
+		// place's refresh (the drawable for it is not free before then anyway). Later than that it would wait a whole
+		// refresh for its drawable, end after the next place too and start "at once" again, every time: the game then
+		// began each frame just after the refresh and spent the rest of it blocked (in game after one missed refresh:
+		// frames started 0.9 ms after the refresh, 7.5 ms in nextDrawable each, and every one counted as late).
+		if (gridStart != 0L && (Math.floorMod(place - 1L, (long)k) == 0L
+				? gridStart < passed - step / 4L && (!paceDispSync || end < passed + gridLead - paceBoundary)
 				: end - gridStart > step && end - passed < step / 2L)) {
 			start = end;
 			place--;
