@@ -5119,7 +5119,6 @@ public final class MGL {
 					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = ftGridDrops = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftX = new long[FT_MAX * FTX_COLS]; // lunar-pace
-					Pt.ready();
 					ftData = new long[FT_MAX * FT_COLS];
 				}
 			} catch (Throwable t) {

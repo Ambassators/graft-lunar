@@ -1,6 +1,5 @@
 // lunar-pace (diagnostics only): the display's own report of when a presented drawable appeared on screen.
-// Graft's library has no way to pass a block, so this small second library adds one presented handler per drawable
-// while a frame-time recording runs. Build: sh tools/build-native.sh
+// Linked into metalbridge.dylib with graft.m and shaders.c. Only recordings attach presented handlers.
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>

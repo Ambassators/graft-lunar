@@ -1,0 +1,58 @@
+// Java agent that makes Graft run under Lunar Client 1.8.9 (loaded with -javaagent).
+plugins {
+    id 'java'
+    id 'com.github.johnrengelman.shadow' version '8.1.1'
+}
+
+version = '1.0'
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+sourceSets {
+    main {
+        java.srcDirs = ['src']
+    }
+}
+
+dependencies {
+    implementation 'org.ow2.asm:asm:9.7.1'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 8
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('jar') {
+    enabled = false
+}
+
+tasks.named('shadowJar') {
+    archiveBaseName = 'graft-bridge'
+    archiveVersion = ''
+    archiveClassifier = ''
+    relocate 'org.objectweb.asm', 'dev.graft.bridge.shaded.asm'
+    exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA', 'META-INF/maven/**'
+    exclude 'module-info.class', 'META-INF/versions/**', 'META-INF/LICENSE'
+    manifest {
+        attributes(
+                'Implementation-Title': 'Graft bridge for Lunar Client 1.8.9',
+                'Implementation-Version': project.version,
+                'Premain-Class': 'dev.graft.bridge.BridgeAgent',
+                'Agent-Class': 'dev.graft.bridge.BridgeAgent',
+                'Can-Redefine-Classes': 'true',
+                'Can-Retransform-Classes': 'true')
+    }
+}
+
+tasks.named('assemble') {
+    dependsOn(tasks.named('shadowJar'))
+}

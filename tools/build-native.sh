@@ -1,12 +1,23 @@
 #!/bin/sh
-# Builds natives/libgraftpt.dylib (see native/graftpt.m) for arm64 and x86_64. tools/build.sh adds it to the jar.
-set -e
+# One universal JNI library. graft.m uses manual retain/release, graftpt.m uses ARC.
+set -eu
 cd "$(dirname "$0")/.."
-JH="$(/usr/libexec/java_home)"
+JH="${JAVA_HOME:-$(/usr/libexec/java_home)}"
+PATH="$PWD/native/build/cmake-env/bin:$PATH"
+export PATH
+sh native/shaderdeps.sh
+D=native/build/shaderdeps
 mkdir -p natives
-clang -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -dynamiclib -fobjc-arc -O2 -Wall \
-	-I"$JH/include" -I"$JH/include/darwin" \
-	-framework Foundation -framework AppKit -framework Metal -framework QuartzCore \
-	-o natives/libgraftpt.dylib native/graftpt.m
-codesign -f -s - natives/libgraftpt.dylib
-file natives/libgraftpt.dylib
+set -- -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -O2 \
+    -I"$JH/include" -I"$JH/include/darwin" -I"$D/glslang" -I"$D/SPIRV-Cross"
+clang "$@" -fobjc-arc -c native/graftpt.m -o native/build/graftpt.o
+clang "$@" -fno-objc-arc -dynamiclib -install_name @rpath/metalbridge.dylib \
+    -framework Cocoa -framework Metal -framework QuartzCore -weak_framework MetalFX -lc++ \
+    -o native/build/metalbridge.dylib native/graft.m native/shaders.c native/build/graftpt.o \
+    "$D/glslang-build/glslang/libglslang.a" "$D/glslang-build/glslang/libMachineIndependent.a" \
+    "$D/glslang-build/glslang/libGenericCodeGen.a" "$D/glslang-build/glslang/OSDependent/Unix/libOSDependent.a" \
+    "$D/glslang-build/SPIRV/libSPIRV.a" "$D/glslang-build/glslang/libglslang-default-resource-limits.a" \
+    "$D/spvc-build/libspirv-cross-c.a" "$D/spvc-build/libspirv-cross-msl.a" "$D/spvc-build/libspirv-cross-glsl.a" \
+    "$D/spvc-build/libspirv-cross-reflect.a" "$D/spvc-build/libspirv-cross-util.a" "$D/spvc-build/libspirv-cross-core.a"
+codesign -f -s - --timestamp=none native/build/metalbridge.dylib
+mv native/build/metalbridge.dylib natives/metalbridge.dylib

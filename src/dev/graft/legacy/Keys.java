@@ -83,8 +83,8 @@ public final class Keys {
 		}
 	}
 
-	/** On an ordinary key press: lets go of modifiers that were released while another app had the keyboard. */
-	private static void releaseStaleModifiers() {
+	/** A click can be the first input after a modifier was released in another application. */
+	static void releaseStaleModifiers() {
 		boolean any = false;
 		for (int[] pair : MODIFIERS) {
 			any |= down[pair[0]] | down[pair[1]];
@@ -101,6 +101,13 @@ public final class Keys {
 				release(MODIFIERS[i][0]);
 				release(MODIFIERS[i][1]);
 			}
+		}
+	}
+
+	static void focusLost() {
+		// AppKit can send the key-up to the next window. Keep the event stream and polling in sync.
+		for (int k = 0; k < down.length; k++) {
+			release(k);
 		}
 	}
 

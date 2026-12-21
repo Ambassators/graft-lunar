@@ -4,3 +4,11 @@
 /test/classes/
 /graft-1.8.9-1.1.1-lunar.jar
 /src.before-*/
+
+/native/build/
+/natives/metalbridge.dylib
+
+/bridge/build/
+/bridge/.gradle/
+/backups/
+/graft-bridge.jar

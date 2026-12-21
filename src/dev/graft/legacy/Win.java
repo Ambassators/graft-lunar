@@ -19,6 +19,7 @@ public final class Win {
 	private static final int[] size = new int[4], events = new int[8 * 1024];
 	private static int width = 854, height = 480;
 	private static boolean created, resized, resizePending, resizeAsked, fullscreen;
+	private static boolean focused;
 	private static String title = "Minecraft";
 	private static DisplayMode mode;
 	private static long nextFrame;
@@ -38,7 +39,7 @@ public final class Win {
 
 	/**
 	 * lunar-quit: a quit request (Cmd+Q, the menu, the Dock) becomes a close request the game acts on from its own
-	 * thread; see native/graftpt.m for the deadlock it ended in. Without that library, AWT's quit handler does the same.
+	 * thread; see native/graftpt.m for the deadlock it ended in. AWT handles quit if the native hook is unavailable.
 	 */
 	private static void quitHook() {
 		if (BENCH || Pt.quitHook()) {
@@ -110,6 +111,13 @@ public final class Win {
 			return;
 		}
 		pumpInput();
+		// Drain the old window's events before releasing any input that AppKit may never deliver an up for.
+		boolean active = Objc.winActive();
+		if (focused && !active) {
+			Keys.focusLost();
+			Mice.focusLost();
+		}
+		focused = active;
 		Objc.winSize(size);
 		int scale = MGL.pixelScale(); // lunar-retina: the native window size is in points
 		int w = size[0] * scale, h = size[1] * scale;

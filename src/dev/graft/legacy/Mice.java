@@ -16,7 +16,16 @@ public final class Mice {
 		int button = -1, wheel = 0;
 		if (type == 2) {
 			button = a;
+			if (state) {
+				Keys.releaseStaleModifiers();
+			}
 			if (a >= 0 && a < buttons.length) {
+				if (buttons[a] && state) {
+					// A second press without a release means the old drag ended outside this window.
+					release(a);
+				} else if (!buttons[a] && !state) {
+					return; // delayed mouse-up after focusLost()
+				}
 				buttons[a] = state;
 			}
 		} else if (type == 4) {
@@ -33,6 +42,20 @@ public final class Mice {
 			y = ey * scale;
 		}
 		queue.add(new long[] {button, state ? 1 : 0, x, y, type == 3 ? edx : 0, type == 3 ? edy : 0, wheel, System.nanoTime()});
+	}
+
+	private static void release(int button) {
+		buttons[button] = false;
+		queue.add(new long[] {button, 0, x, y, 0, 0, 0, System.nanoTime()});
+	}
+
+	static void focusLost() {
+		for (int b = 0; b < buttons.length; b++) {
+			if (buttons[b]) {
+				release(b);
+			}
+		}
+		dx = dy = dwheel = 0;
 	}
 
 	public static void create() {
