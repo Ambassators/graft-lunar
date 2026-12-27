@@ -41,7 +41,12 @@ public final class AgentLog {
             timestamp = Long.toString(System.currentTimeMillis());
         }
         String line = timestamp + " [graft-bridge] " + message;
-        System.out.println(line);
+        try {
+            System.out.println(line);
+        }
+        catch (Throwable unavailable) {
+            // The game replaces System.out; a class transformer that logs must not fail because of that.
+        }
         synchronized (LOCK) {
             try {
                 File file = logFile();

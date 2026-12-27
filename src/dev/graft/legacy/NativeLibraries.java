@@ -13,7 +13,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 /** The renderer and timing JNI classes share one library per class loader. */
 final class NativeLibraries {
 	static {
-		load("metalbridge.dylib");
+		load("metalbridge.dylib"); // The only native library. Built in the starr repository and updated by hand.
 	}
 
 	private NativeLibraries() {

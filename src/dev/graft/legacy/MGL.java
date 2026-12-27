@@ -39,14 +39,21 @@ public final class MGL {
 		S_DRAW_IDX = sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"), S_CULL = sel("setCullMode:"),
 		S_BIAS = sel("setDepthBias:slopeScale:clamp:");
 
-	private static final long device, queue, vfn, tvfn, ffn, presentPipe, white;
+	static final long device; // lunar-glass: this and the methods below that are not private are used by Glass
+	private static final long queue, vfn, tvfn, ffn, presentPipe, white, fixedLib, clearVfn;
 	private static long cmd, renc, benc, pool;
+	private static Thread poolThread; // a pool can only be ended by the thread that began it
 	private static int encFb = -1, encW, encH;
 	private static boolean encDepth;
 
 	private static long library() {
+		return library("fixed.metal");
+	}
+
+	/** Compiles a packaged shader source. */
+	static long library(String name) {
 		String src;
-		try (InputStream in = MGL.class.getResourceAsStream("/assets/graft/fixed.metal")) {
+		try (InputStream in = MGL.class.getResourceAsStream("/assets/graft/" + name)) {
 			ByteArrayOutputStream out = new ByteArrayOutputStream();
 			byte[] b = new byte[8192];
 			for (int n; (n = in.read(b)) > 0; ) {
@@ -54,7 +61,7 @@ public final class MGL {
 			}
 			src = new String(out.toByteArray(), "UTF-8");
 		} catch (Exception e) {
-			throw new IllegalStateException("Graft: missing fixed.metal", e);
+			throw new IllegalStateException("Graft: missing " + name, e);
 		}
 		ByteBuffer err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
 		long lib = objc_msgSend(device, sel("newLibraryWithSource:options:error:"), nsString(src), 0L, Objc.address(err));
@@ -64,20 +71,23 @@ public final class MGL {
 		return lib;
 	}
 
-	private static long attachment(long desc) {
+	static long attachment(long desc) {
 		return send(send(desc, "colorAttachments"), "objectAtIndexedSubscript:", 0L);
 	}
 
-	private static long newPipeline(long desc) {
+	static long newPipeline(long desc) {
 		ByteBuffer err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
-		long archives = archiveArray;
+		boolean background = Thread.currentThread() == specThread; // lunar-gpu: see specialised()
+		long archives = background ? 0L : archiveArray;
 		if (archives != 0L) {
 			send(desc, "setBinaryArchives:", archives); // compiled on an earlier run: no compile now
 		}
 		long ftP0 = System.nanoTime(); // lunar-perf: pipeline builds counted and timed for the frame-time recorder
 		long p = objc_msgSend(device, sel("newRenderPipelineStateWithDescriptor:error:"), desc, Objc.address(err));
-		ftPipeNanos += System.nanoTime() - ftP0; // lunar-perf (loader-thread prewarm builds may race this: diagnostics only)
-		ftPipes++; // lunar-perf
+		if (!background) {
+			ftPipeNanos += System.nanoTime() - ftP0; // lunar-perf (loader-thread prewarm builds may race this: diagnostics only)
+			ftPipes++; // lunar-perf
+		}
 		if (p != 0L && archives != 0L) {
 			synchronized (ARCHIVE_LOCK) {
 				if ((objc_msgSend(archive, sel("addRenderPipelineFunctionsWithDescriptor:error:"), desc, Objc.address(err)) & 0xFF) != 0L) { // BOOL
@@ -156,7 +166,7 @@ public final class MGL {
 		}
 	}
 
-	private static long newTexture(int w, int h, int levels, int format) {
+	static long newTexture(int w, int h, int levels, int format) {
 		long d = objc_msgSend(cls("MTLTextureDescriptor"), sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), format, w, h, 0L);
 		send(d, "setMipmapLevelCount:", levels);
 		send(d, "setUsage:", 1L | 4L); // shader read | render target
@@ -164,15 +174,143 @@ public final class MGL {
 		return send(device, "newTextureWithDescriptor:", d);
 	}
 
-	private static long cmd() {
+	/** The open command buffer, for anything but a render pass of beginPass. */
+	static long cmd() {
+		if (heldOld) {
+			sendHeld();
+		}
+		passCmd();
+		cmdOther = true;
+		return cmd;
+	}
+
+	private static long passCmd() {
 		if (cmd == 0L) {
 			cmd = send(send(queue, "commandBuffer"), "retain");
+			cmdOther = false;
+			cmdColor = cmdDepth = 0L;
 		}
 		return cmd;
 	}
 
-	private static void endEncoders() {
+	// ---------------------------------------------------------------- frames nobody sees (lunar-unseen)
+
+	// Without a limit the game makes several frames per refresh and the display takes one: at 412 fps on a 120 Hz panel seven
+	// frames in ten were drawn in full by the GPU and never shown. Which frame is shown is known when it ends (presentDue),
+	// and until then nothing of it has to be on the GPU. So a frame that is not shown is recorded as always, but its command
+	// buffers are held back; when the next frame clears what they drew into, they are thrown away. Everything else that
+	// happens first (that picture read or drawn on without a clear, an upload, a copy, a shader program) commits them, in
+	// their order, as if they had never been held. Only command buffers made of nothing but passes into one framebuffer
+	// are held: a frame with an upload in it goes to the GPU. The HUD's (see park) are held from the start, because
+	// they are ready before the frame's end. Needs the present thread and no frameBlend, which mixes in every frame.
+	// skipUnseen in config/graft.properties, -Dgraft.skipUnseen.
+	static boolean skipOn = !"false".equals(System.getProperty("graft.skipUnseen"));
+	private static boolean skipNow; // for the frame being recorded
+	private static final int HELD = 8;
+	private static final long[] heldCb = new long[HELD], heldCbColor = new long[HELD], heldCbDepth = new long[HELD]; // in GL's order
+	private static int heldCbs, heldSlot; // whose transient memory they use
+	private static boolean heldOld, heldLast; // they are an earlier frame's; its last one is still there
+	private static boolean cmdOther; // the open command buffer has more in it than passes into cmdColor and cmdDepth
+	private static long cmdColor, cmdDepth;
+	static int ftUnseen, ftUnseenSent; // frames thrown away; held command buffers that were needed after all
+
+	private static void hold(long cb, long color, long depth) {
+		heldCb[heldCbs] = cb;
+		heldCbColor[heldCbs] = color;
+		heldCbDepth[heldCbs++] = depth;
+		heldSlot = frame;
+	}
+
+	private static void sendHeld() {
+		for (int i = 0; i < heldCbs; i++) {
+			send(heldCb[i], "commit");
+			partCmd[heldSlot][partN[heldSlot]++] = heldCb[i];
+		}
+		if (heldOld) {
+			ftUnseenSent += heldCbs;
+		}
+		heldCbs = 0;
+		heldOld = heldLast = false;
+	}
+
+	/** A pass is about to begin: the last held command buffer is not needed if this clears what it drew, all others are. */
+	private static void passOver(long color, long depth, boolean cleared) {
+		int i = heldCbs - 1;
+		if (cleared && encColors == 1 && heldCbColor[i] == color && heldCbDepth[i] == depth) {
+			send(heldCb[i], "release");
+			heldCbs = i;
+			heldOld = i > 0;
+			if (heldLast) {
+				ftUnseen++;
+				heldLast = false;
+			}
+			return;
+		}
+		sendHeld();
+	}
+
+	/** This texture is about to be read. */
+	private static void readsHeld(long mtl) {
+		for (int i = 0; i < heldCbs; i++) {
+			if (heldCbColor[i] == mtl || heldCbDepth[i] == mtl) {
+				sendHeld();
+				return;
+			}
+		}
+	}
+
+	/** True if the GPU may still be working on what was recorded in this frame slot. */
+	private static boolean busy(int slot) {
+		return frameCmd[slot] != 0L || partN[slot] > 0;
+	}
+
+	/** The busy slot recorded first, or -1. */
+	private static int oldest() {
+		int o = -1;
+		for (int i = 0; i < FRAMES; i++) {
+			if (busy(i) && (o < 0 || frameSeq[i] < frameSeq[o])) {
+				o = i;
+			}
+		}
+		return o;
+	}
+
+	/** After a frame: waits until the GPU is less than `frames` frames behind, and picks the slot for the next one. */
+	private static void nextSlot() {
+		frameSeq[frame] = frameNumber;
+		int n = 0;
+		for (int i = 0; i < FRAMES; i++) {
+			n += busy(i) ? 1 : 0;
+		}
+		for (; n >= frames; n--) {
+			retire(oldest());
+		}
+		int next = 0;
+		while (next < FRAMES && (busy(next) || heldCbs > 0 && next == heldSlot)) {
+			next++;
+		}
+		if (next == FRAMES) {
+			retire(next = oldest());
+		}
+		frame = next;
+		int first = oldest();
+		if (first < 0 || frameSeq[first] > frameSeq[frame]) {
+			ChunkArena.completed(frame); // lunar-terrain: not while an earlier frame may still read what was released in this slot
+		}
+	}
+
+	/** Ends every open pass, also one set aside. */
+	static void endEncoders() {
+		endPass();
+		unpark();
+	}
+
+	private static void endPass() {
+		if (heldFb != 0) {
+			applyClear(heldFb); // starts (and below ends) the pass that clears it
+		}
 		if (renc != 0L) {
+			flushBatch(); // lunar-cpu: a draw still waiting for more quads belongs to this encoder
 			send(renc, "endEncoding");
 			renc = 0L;
 			encFb = -1;
@@ -192,8 +330,104 @@ public final class MGL {
 		}
 	}
 
+	// ---------------------------------------------------------------- a pass set aside (lunar-park)
+
+	// Lunar draws its HUD into a framebuffer of its own in the middle of the frame and then goes on in the game's. The game's
+	// pass was ended for that and a second one started, which wrote the whole picture to memory and read it back. Now the
+	// open pass is set aside and the other framebuffer gets a command buffer of its own that is committed first; back in the
+	// game's framebuffer the same pass goes on. That changes the order in which the GPU works, so only when neither pass can
+	// tell (canPark): then the other pass's results are there before the parked pass goes on to read them. Everything that
+	// does not fit (an upload, a read-back, a third framebuffer, a texture the parked pass drew) ends the parked pass and
+	// commits it first, which is GL's order again. Its command buffer has to hold nothing before the pass, or that would
+	// move behind the other pass too.
+	private static final boolean PARK = !"false".equals(System.getProperty("graft.parkPass"));
+	private static long parkCmd, parkEnc, parkColor, parkDepth; // the pass set aside; parkEnc 0 = none
+	private static int parkFb, parkPass, passes, passId, soloPass = -1, progPass = -1; // passId: number of the open pass; a resumed one keeps it
+	private static final long[][] partCmd = new long[4][8 + HELD]; // command buffers of a frame committed before its last
+	private static final int[] partN = new int[4];
+
+	/** True if a pass on this framebuffer may run on the GPU before the open or parked pass of the current command buffer. */
+	private static boolean canPark(int fb) {
+		int from = parkEnc != 0L ? parkPass : passId, fromFb = parkEnc != 0L ? parkFb : encFb;
+		if (!PARK || fb <= 0 || fromFb <= 0 || fb == fromFb || soloPass != from || progPass == from || Programs.current != null || partN[frame] + heldCbs > 6) {
+			return false;
+		}
+		Fbo a = fbos.get(fromFb), b = fbos.get(fb);
+		if (a == null || b == null || a.draw.length != 1 || b.draw.length != 1 || a.draw[0] < 0 || b.draw[0] < 0) {
+			return false;
+		}
+		Tex at = textures.get(a.color[a.draw[0]]), bt = textures.get(b.color[b.draw[0]]);
+		if (at == null || bt == null || at == bt || at.mtl == 0L || bt.mtl == 0L || bt.readPass == from || a.depthTex != 0 || b.depthTex != 0) {
+			return false;
+		}
+		Long ad = renderbuffers.get(a.depth), bd = renderbuffers.get(b.depth);
+		return ad == null || !ad.equals(bd);
+	}
+
+	private static void park() {
+		flushBatch();
+		Fbo f = fbos.get(encFb);
+		parkColor = textures.get(f.color[f.draw[0]]).mtl;
+		parkDepth = cmdDepth;
+		parkEnc = renc;
+		parkCmd = cmd;
+		parkFb = encFb;
+		parkPass = passId;
+		renc = cmd = 0L;
+		encFb = -1;
+	}
+
+	/** Ends the parked pass and commits it ahead of the current command buffer, which nobody has committed yet: GL's order. */
+	private static void unpark() {
+		if (parkEnc != 0L) {
+			send(parkEnc, "endEncoding");
+			parkEnc = 0L;
+			commitPart(parkCmd);
+		}
+	}
+
+	/** Commits a command buffer of this frame that is not its last; retire waits for it too. */
+	private static void commitPart(long cb) {
+		sendHeld();
+		send(cb, "commit");
+		partCmd[frame][partN[frame]++] = cb;
+	}
+
+	/** Goes on with the parked pass, after the passes recorded since. */
+	private static void resume() {
+		endPass(); // with a clear still held for the other framebuffer
+		if (cmd != 0L) {
+			if (heldOld) {
+				sendHeld();
+			}
+			if (skipNow && !cmdOther && cmdColor != 0L) {
+				hold(cmd, cmdColor, cmdDepth);
+			} else {
+				commitPart(cmd);
+			}
+		}
+		cmd = parkCmd;
+		cmdOther = false; // it has that pass alone
+		cmdColor = parkColor;
+		cmdDepth = parkDepth;
+		renc = parkEnc;
+		parkEnc = 0L;
+		encFb = lastPassFb = parkFb;
+		passId = soloPass = parkPass;
+		Fbo f = fbos.get(encFb);
+		Tex t = textures.get(f.color[f.draw[0]]);
+		passColor[0] = t.mtl;
+		encFormats[0] = t.format;
+		encColors = 1;
+		encW = t.w;
+		encH = t.h;
+		encDepth = f.depth != 0 && renderbuffers.get(f.depth) != null;
+		freshEncoder();
+	}
+
 	private static long blit() {
 		if (benc == 0L) {
+			flushWindow();
 			endEncoders();
 			benc = send(cmd(), "blitCommandEncoder");
 		}
@@ -204,6 +438,7 @@ public final class MGL {
 	private static void finish() {
 		endEncoders();
 		if (cmd != 0L) {
+			sendHeld();
 			send(cmd, "commit");
 			send(cmd, "waitUntilCompleted");
 			send(cmd, "release");
@@ -218,11 +453,13 @@ public final class MGL {
 	private static final long[] frameCmd = new long[FRAMES];
 	private static final long[] frameCommit = new long[FRAMES]; // lunar-pace: when the frame was committed, and whether it carried a present
 	private static final boolean[] frameShown = new boolean[FRAMES];
+	private static final int[] frameSeq = new int[FRAMES]; // the frame last recorded in each slot
 	private static final int[] frameRow = new int[FRAMES], frameFile = new int[FRAMES]; // lunar-perf: the frame's row in the recording
 	@SuppressWarnings("unchecked")
 	private static final ArrayList<Ring>[] rings = new ArrayList[] {new ArrayList<Ring>(), new ArrayList<Ring>(), new ArrayList<Ring>(), new ArrayList<Ring>()};
 	private static int frame, ringIdx;
-	private static long rBuf, rOff, rAddr;
+	static long rBuf, rOff;
+	private static long rAddr;
 	private static ByteBuffer rView;
 
 	private static final class Ring {
@@ -263,7 +500,7 @@ public final class MGL {
 	}
 
 	/** Copies native memory into transient GPU memory; result in rBuf/rOff. */
-	private static void copyIn(long src, long len) {
+	static void copyIn(long src, long len) {
 		alloc(len);
 		Objc.memcpy(rAddr + rOff, src, len);
 	}
@@ -283,6 +520,7 @@ public final class MGL {
 		if (encFb == 0) {
 			endEncoders();
 		}
+		dropWindow();
 		if (defColor != 0L) {
 			send(defColor, "release");
 			send(defDepth, "release");
@@ -292,8 +530,10 @@ public final class MGL {
 		defW = w;
 		defH = h;
 		if (layer != 0L) {
-			Objc.drawableSize(layer, w, h);
-			objc_msgSend(layer, sel("setContentsScale:"), (double)retinaScale); // lunar-retina: drawable pixels per point
+			synchronized (AP_LAYER) { // lunar-async: not while the present thread holds a drawable of the old size
+				Objc.drawableSize(layer, w, h);
+				objc_msgSend(layer, sel("setContentsScale:"), (double)retinaScale); // lunar-retina: drawable pixels per point
+			}
 		}
 	}
 
@@ -301,10 +541,31 @@ public final class MGL {
 	// display doubles it). With retina=true in config/graft.properties (or -Dgraft.retina=true) the window reports its
 	// size in real pixels, so the game renders at the panel's resolution: four times the pixels on a 2x display. The
 	// file is re-read when it changes, so the setting can be flipped while the game runs (the game sees a resize).
-	private static boolean retinaOn = "true".equals(System.getProperty("graft.retina"));
+	static boolean retinaOn = "true".equals(System.getProperty("graft.retina"));
 	private static int retinaScale = 1;
 	private static long retinaCheckedAt, retinaStamp = -1L, retinaKey;
 	private static java.io.File retinaFile;
+
+	/** config/graft.properties, null when Graft's own setting for it cannot be read. */
+	static java.io.File configFile() {
+		if (retinaFile == null) {
+			try {
+				java.lang.reflect.Field f = Class.forName("dev.graft.legacy.Scale").getDeclaredField("file");
+				f.setAccessible(true);
+				retinaFile = (java.io.File)f.get(null);
+			} catch (ReflectiveOperationException | LinkageError e) {
+				return null;
+			}
+		}
+		return retinaFile;
+	}
+
+	/** The settings screen wrote the file: read it now, not up to a second later. */
+	static void configChanged() {
+		retinaCheckedAt = 0L;
+		retinaStamp = -1L;
+		pixelScale();
+	}
 
 	/** Pixels per point the game should render at: 1, or the display's scale when the retina setting is on. */
 	static int pixelScale() {
@@ -314,12 +575,7 @@ public final class MGL {
 		}
 		retinaCheckedAt = now;
 		try {
-			if (retinaFile == null) {
-				java.lang.reflect.Field f = Class.forName("dev.graft.legacy.Scale").getDeclaredField("file");
-				f.setAccessible(true);
-				retinaFile = (java.io.File)f.get(null);
-			}
-			if (retinaFile != null && retinaFile.lastModified() != retinaStamp) {
+			if (configFile() != null && retinaFile.lastModified() != retinaStamp) {
 				retinaStamp = retinaFile.lastModified();
 				java.util.Properties p = new java.util.Properties();
 				try (java.io.FileReader r = new java.io.FileReader(retinaFile)) {
@@ -346,6 +602,11 @@ public final class MGL {
 						gridReset();
 					}
 				}
+				v = p.getProperty("lateDraw"); // lunar-late
+				if (v != null && lateOn != "true".equalsIgnoreCase(v.trim())) {
+					lateOn = !lateOn;
+					gridReset();
+				}
 				v = p.getProperty("frameGridMax"); // lunar-pace: most frames per refresh in automatic mode
 				if (v != null && v.trim().matches("[1-8]") && Integer.parseInt(v.trim()) != gridMax) {
 					gridMax = Integer.parseInt(v.trim());
@@ -359,6 +620,19 @@ public final class MGL {
 				if (v != null && paceDispSync != "true".equalsIgnoreCase(v.trim())) {
 					paceDispSync = !paceDispSync;
 					layerMode();
+				}
+				v = p.getProperty("asyncPresent"); // lunar-async: see paceAsync
+				if (v != null) {
+					paceAsync = "true".equalsIgnoreCase(v.trim());
+				}
+				v = p.getProperty("skipUnseen"); // lunar-unseen
+				if (v != null && skipOn != "true".equalsIgnoreCase(v.trim())) {
+					skipOn = !skipOn;
+					gridReset();
+				}
+				v = p.getProperty("renderPriority"); // lunar-prio: see prioOn
+				if (v != null) {
+					prioOn = "true".equalsIgnoreCase(v.trim());
 				}
 			}
 			if (!retinaOn) {
@@ -409,8 +683,10 @@ public final class MGL {
 
 	private static void layerMode() {
 		if (layer != 0L) {
-			send(layer, "setMaximumDrawableCount:", drawables());
-			send(layer, "setDisplaySyncEnabled:", vsync || paceDispSync ? 1L : 0L);
+			synchronized (AP_LAYER) { // lunar-async
+				send(layer, "setMaximumDrawableCount:", drawables());
+				send(layer, "setDisplaySyncEnabled:", vsync || paceDispSync ? 1L : 0L);
+			}
 		}
 	}
 
@@ -550,8 +826,12 @@ public final class MGL {
 		}
 		if (phase < paceHold) {
 			long until = start + paceHold - lat;
-			while (System.nanoTime() < until) {
-				// under 1.2 ms, a few times a second at most
+			if (apOn()) {
+				apHold = until; // lunar-async: the present thread holds it, the game goes on
+			} else {
+				while (System.nanoTime() < until) {
+					// under 1.2 ms, a few times a second at most
+				}
 			}
 			ftHeld++;
 		}
@@ -640,7 +920,7 @@ public final class MGL {
 	private static void cmdDone(long cb, long commit, boolean shown, int row, int file, int col) {
 		long[] x = ftX;
 		boolean rec = x != null && ftData != null && file == ftFiles && row >= 0 && row < FT_MAX;
-		boolean run = gridMode != 0;
+		boolean run = gridMode != 0 || lateOn;
 		if (!shown && !rec && !run || paceSync != 1 || gpuKeysBad) {
 			return;
 		}
@@ -658,6 +938,9 @@ public final class MGL {
 				}
 			}
 			long ge = cmdTime(cb, gpuKeyGe), gs = rec || run ? cmdTime(cb, gpuKeyGs) : 0L;
+			if (col == 5 && gs != 0L && partEnd != 0L) {
+				gs = ge - (Math.max(0L, ge - Math.max(gs, partEnd)) + partBusy); // lunar-park: the whole frame, without the gaps between its command buffers
+			}
 			if (shown && ge != 0L) {
 				gpuLats[gpuLatAt++ & 7] = ge - commit;
 				long a = 0L, b = 0L; // longest and second longest
@@ -698,12 +981,41 @@ public final class MGL {
 		}
 	}
 
+	private static long partBusy, partEnd; // lunar-park: GPU time of the frame's earlier command buffers (overlaps counted once), when the last ended
+
+	private static void partTimes(int slot) {
+		partBusy = partEnd = 0L;
+		if (partN[slot] == 0 || gpuKeyGe == 0L || gpuKeysBad || paceSync != 1 || gridMode == 0 && !lateOn && ftData == null) {
+			return;
+		}
+		try {
+			for (int i = 0; i < partN[slot]; i++) {
+				long gs = cmdTime(partCmd[slot][i], gpuKeyGs), ge = cmdTime(partCmd[slot][i], gpuKeyGe);
+				if (gs != 0L && ge > partEnd) {
+					partBusy += ge - Math.max(gs, partEnd);
+					partEnd = ge;
+				}
+			}
+		} catch (Throwable t) {
+			partBusy = partEnd = 0L;
+		}
+	}
+
 	/** Waits for a frame's GPU work, so its transient memory can be used again. */
 	private static void retire(int slot) {
+		for (int i = 0; i < partN[slot]; i++) { // lunar-park: committed before the last one, but it need not wait for them
+			send(partCmd[slot][i], "waitUntilCompleted");
+		}
+		partTimes(slot);
 		long cb = frameCmd[slot];
-		send(cb, "waitUntilCompleted");
-		cmdDone(cb, frameCommit[slot], frameShown[slot], frameRow[slot], frameFile[slot], 5);
-		send(cb, "release");
+		if (cb != 0L) { // 0: a frame that was held back and then needed, see sendHeld
+			send(cb, "waitUntilCompleted");
+			cmdDone(cb, frameCommit[slot], frameShown[slot], frameRow[slot], frameFile[slot], 5);
+			send(cb, "release");
+		}
+		while (partN[slot] > 0) {
+			send(partCmd[slot][--partN[slot]], "release");
+		}
 		frameCmd[slot] = 0L;
 	}
 
@@ -713,10 +1025,12 @@ public final class MGL {
 		if (n == frames || cmd != 0L) {
 			return;
 		}
+		sendHeld();
 		for (int i = 0; i < FRAMES; i++) {
-			if (frameCmd[i] != 0L) {
+			if (busy(i)) {
 				retire(i);
 			}
+			ChunkArena.completed(i); // lunar-terrain
 		}
 		frames = n;
 		frame = 0;
@@ -773,6 +1087,19 @@ public final class MGL {
 	static int gridMode = Math.max(0, Math.min(8, Integer.getInteger("graft.frameGrid", 1)));
 	static int gridMax = Math.max(1, Math.min(8, Integer.getInteger("graft.frameGridMax", 8))); // most frames per refresh in automatic mode
 	static int gridBudget = 100; // percent of the refresh interval the frames may fill (live tuning only)
+	// lunar-late: one frame per refresh, started as late as it can be. The start is the grid's own (see gridShift in
+	// gridWait): the hand-over falls just before the display lets go of a drawable, and input is read after the wait
+	// (Win.update). Counting back from the end of the GPU work instead started the frame 1 to 3 ms earlier for the same
+	// refresh (measured in a window: 27 to 30 ms from start to screen against 26 to 27). It only holds the start back
+	// where the GPU takes long: in game frames finished up to about 3 ms after a refresh were on screen with the ones
+	// finished long before it, later ones often a refresh after them. So the GPU should typically be done lateAim after
+	// the refresh. The GPU draws no frame that is not shown. Goes before gridMode, and other than frameGridMax=1 it takes
+	// any limit from the refresh rate up and is not given up for late frames. A scene that does not fit into a refresh
+	// runs free, where waiting for the next place would halve the frame rate. lateDraw in config/graft.properties,
+	// -Dgraft.lateDraw; fields 15 and 16 of the pacing file (on, aim in us).
+	static boolean lateOn = "true".equals(System.getProperty("graft.lateDraw"));
+	static long lateAim = Integer.getInteger("graft.lateAim", 3000) * 1000L; // ns after the refresh the GPU should be done at
+	private static boolean lateHeavy;
 	private static int gridK, gridUp, gridUpNeed = 480, gridCalm, paceLimitFps, paceLimitFrame = -1, gridBusyAt, gridWorkAt, gridWin, gridWinOver, gridWinAll, gridWallAt, gridGrace, gridLateWins, gridShiftAt;
 	private static long gridStart, gridLead = 3000000L, paceBegan, gridCpuLast, gridShownAt, gridShift;
 	private static boolean gridFront = true, gridDropped, gridShow;
@@ -792,18 +1119,39 @@ public final class MGL {
 		gridK = gridUp = gridWin = gridWinOver = gridCalm = gridGrace = gridLateWins = 0;
 		gridShift = 0L;
 		gridUpNeed = 480;
-		gridDropped = false;
+		gridDropped = lateHeavy = false;
+	}
+
+	/** Frames per refresh interval with lateDraw: 1, or 0 while a frame does not fit into one. */
+	private static int latePick(long period) {
+		System.arraycopy(gridBusy, 0, gridTmp, 0, 32);
+		java.util.Arrays.sort(gridTmp);
+		long cost = Math.max(gridTmp[16], gpuRun); // the typical frame's
+		if (gridK > 0 ? cost > period * 95L / 100L : lateHeavy && cost > period * 8L / 10L) {
+			lateHeavy = true;
+			gridUp = 0;
+			return 0;
+		}
+		if (lateHeavy && ++gridUp < 60) {
+			return 0;
+		}
+		lateHeavy = false;
+		gridUp = 0;
+		return 1;
 	}
 
 	// Frames per refresh interval for the next frame; 0 = no grid.
 	private static int gridPick(long period) {
-		if (gridMode == 0 || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L || !gridFront) {
+		if (gridMode == 0 && !lateOn || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L || !gridFront) {
 			gridUp = gridWin = gridWinOver = 0;
 			return 0;
 		}
 		long refresh = (1000000000L + period / 2L) / period;
 		boolean limited = paceLimitFrame == frameNumber - 1; // Win.sync ran since the last present: the game has a limit
 		int kmax = limited ? (int)Math.min(8L, paceLimitFps / refresh) : 8;
+		if (lateOn) {
+			return kmax < 1 ? 0 : latePick(period); // a limit under the refresh rate keeps the ordinary limiter
+		}
 		if (gridMode >= 2) {
 			return Math.min(gridMode, kmax);
 		}
@@ -816,12 +1164,37 @@ public final class MGL {
 		// GPU's run time. Neither includes the wait for a drawable, which made the old estimate too high to ever start.
 		System.arraycopy(gridBusy, 0, gridTmp, 0, 32);
 		java.util.Arrays.sort(gridTmp);
-		long cost = Math.max(gridTmp[28], gpuRun);
+		boolean one = skipNow && gpuRun + gpuRun / 8L <= period * 9L / 10L; // lunar-unseen: the GPU draws one a refresh, whatever k is
+		long cost = one ? gridTmp[28] : Math.max(gridTmp[28], gpuRun);
 		cost += cost / 8L + 200000L;
 		gridCost = cost;
 		int fit = (int)Math.min(kmax, period * gridBudget / 100L / cost), k = gridK;
 		if (k == 0 && gpuRun == 0L && !gpuKeysBad) {
 			return 0; // no GPU times yet
+		}
+		// lunar-async: with the presents on their own thread the game is not held by the display off the grid either, so one
+		// per refresh is no longer a step: too slow for two, it runs free (k = 0) and joins at two once that fits. It used to
+		// stay at one for 480 to 4800 frames after a step down (in game: 120 fps for 4.5 s and more with 3.6 ms of work a
+		// frame, then 312 fps and up). Off the grid it costs nothing to wait that long. frameGridMax=1 still gives one.
+		boolean free = kmax >= 2 && apOn();
+		if (free && limited && paceLimitFps * 100L > 2L * refresh * 107L) {
+			// The grid only has whole multiples of the refresh rate and climbs to them step by step: a limit of 300 read 240.
+			// Above two per refresh the game's own limiter gives the number that was asked for.
+			gridUp = gridWin = gridWinOver = 0;
+			return 0;
+		}
+		if (free && k < 2) {
+			long cpu = gridTmp[16] + gridTmp[16] / 8L + 200000L, gpu = one ? 0L : gpuRun + gpuRun / 8L;
+			if (k == 1 || 2L * Math.max(cpu, gpu) > period) {
+				gridUp = gridWin = gridWinOver = 0;
+				return 0;
+			}
+			if (++gridUp < (gridDropped ? gridUpNeed : 60)) {
+				return 0;
+			}
+			gridUp = gridWin = gridWinOver = 0;
+			gridGrace = 120;
+			return 2;
 		}
 		boolean pinned = k == 0 && fit < 1 && gridTmp[28] + gridTmp[28] / 8L + 200000L <= period;
 		if (pinned) {
@@ -867,7 +1240,7 @@ public final class MGL {
 				gridUpNeed = Math.min(gridUpNeed * 2, k >= 3 ? 20000 : 4800);
 				gridDropped = true;
 				ftGridDrops++;
-				return k - 1;
+				return free && k == 2 ? 0 : k - 1;
 			}
 			// The wait before the next step up doubles with every step down and would otherwise only ever grow: every
 			// display sleep costs one step down, so after a few in a long session the game sat at one per refresh for
@@ -892,7 +1265,14 @@ public final class MGL {
 			// in six at 120 fps, and kept the test above failing on and off, so the count never reached the step up: 15 s
 			// at one per refresh in a scene that ran two evenly when forced). Above two the GPU's run time has to fit too.
 			long cpu = gridTmp[16] + gridTmp[16] / 8L + 200000L;
-			up = k < kmax && (k + 1L) * cpu <= period && (k == 1 || (k + 1L) * (gpuRun + gpuRun / 8L) <= period * 9L / 10L);
+			if (k == 1) {
+				// The render thread's core clocks down too when it idles most of a refresh: the same view took it 1.16 ms a
+				// frame at one per refresh and 0.42 ms at two or free running (361 draws), 1.11 and 0.41 ms (216 draws). A
+				// frame that reads 4.5 ms here takes well under 4 at two, but was never tried. Two thirds is the careful half
+				// of what was measured; the evidence rule above takes a trial that does not hold back.
+				cpu = cpu * 2L / 3L;
+			}
+			up = k < kmax && (k + 1L) * cpu <= period && (k == 1 || one || (k + 1L) * (gpuRun + gpuRun / 8L) <= period * 9L / 10L);
 			if (up && k >= 2) {
 				// Above two there also has to be room on the clock for one more frame: the time the game idles in a refresh
 				// interval now against what a frame takes from start to end, waits for the drawable and the GPU included
@@ -971,6 +1351,7 @@ public final class MGL {
 		// sets the lead: every 16 shown frames it moves by what their median wait is above or below a millisecond.
 		long want = Math.max(500000L, Math.min(work + (paceGpu ? gpuLat : 0L) + paceSafety + 500000L,
 				paceDispSync ? Math.max(period / 2L, period - 1500000L) : period));
+		boolean late = lateOn && apOn(); // lunar-late
 		if (!paceDispSync) {
 			gridShift = 0L;
 		} else if (gridWorkAt - gridShiftAt >= 16) {
@@ -979,12 +1360,24 @@ public final class MGL {
 			java.util.Arrays.sort(gridTmp2);
 			long over = gridTmp2[8] - 1000000L;
 			if (over > 600000L || over < -600000L) {
-				gridShift += over;
+				gridShift += late ? Math.max(-2400000L, Math.min(over, 480000L)) : over; // late: no more than the lead moves in 16 frames
 			}
 		}
 		gridShift = Math.max(0L, Math.min(gridShift, want - 500000L)); // the lead stays at half a millisecond or more
 		want -= gridShift;
-		if (want > gridLead + 150000L || want < gridLead - 500000L) {
+		if (late) {
+			// The median: the longest of the last few jumped by milliseconds with other work on the GPU. The start moves in
+			// small steps, so the game time between two frames stays a refresh and no place comes twice.
+			System.arraycopy(gpuLats, 0, gridTmp2, 0, 8);
+			java.util.Arrays.sort(gridTmp2, 0, 8);
+			long guard = Math.min(work + gridTmp2[4] - lateAim, period);
+			if (want < guard) {
+				gridShift = Math.max(0L, gridShift - (guard - want));
+				want = guard;
+			}
+			want = gridLead + Math.max(-30000L, Math.min(want - gridLead, 150000L));
+		}
+		if (late || want > gridLead + 150000L || want < gridLead - 500000L) {
 			gridLead = want;
 		}
 		long base = v + paceBoundary - gridLead;
@@ -1005,9 +1398,14 @@ public final class MGL {
 		// frame: three frames in two refreshes at two per refresh, the GPU slowed its clock under the lighter load (4.2 ms
 		// a frame against 2.1 ms), two no longer fitted and the grid stepped down to one (in game: 163 and 135 fps where
 		// forced two then ran at 238.8 with the GPU back at 2.1 ms).
-		if (gridStart != 0L && (Math.floorMod(place - 1L, (long)k) == 0L
+		// lunar-late: started much after its place it would come a refresh later, with the next one right behind it.
+		if (gridStart != 0L && (late ? gridStart < passed - step / 4L && end - passed < 1000000L
+				: Math.floorMod(place - 1L, (long)k) == 0L
 				? gridStart < passed - step / 4L && (!paceDispSync || end < passed + gridLead - paceBoundary)
-				: (paceDispSync || end - gridStart > step) && end - passed < step / 2L)) {
+				: (paceDispSync || end - gridStart > step) && end - passed < step / 2L
+						// With a limit, one frame per place: a short frame that started in the passed place ends before half
+						// the step too, and each one after it started at once as well (a limit of 240 gave 530 to 630 fps).
+						&& (paceLimitFrame != frameNumber - 1 || gridStart < passed - step / 4L))) {
 			start = end;
 			place--;
 		}
@@ -1036,8 +1434,8 @@ public final class MGL {
 				// the refresh. A frame that only fills the step between two shown ones may run long: the shown frame
 				// waits for its drawable until the refresh anyway. With every frame's length counted, automatic mode left
 				// two per refresh within seconds of reaching it (119.6 fps over 15 s where forced two ran at 238.8).
-				boolean late = now - (base + place * step) > 1000000L;
-				if (late) {
+				boolean behind = now - (base + place * step) > 1000000L;
+				if (behind) {
 					ftGridOver++;
 				}
 				if (gridGrace > 0) {
@@ -1046,7 +1444,7 @@ public final class MGL {
 					if (gridWin++ == 0) {
 						gridWinAll = 0;
 					}
-					if (late) {
+					if (behind) {
 						gridWinOver++;
 					}
 				}
@@ -1197,37 +1595,16 @@ public final class MGL {
 	private static long blendFrame(boolean due) {
 		if (!blendOn || vsync || !PRESENT_PACING || blendFailed != 0) {
 			blendCount = 0;
-			return defColor;
+			return picture();
 		}
 		int n = ++blendCount;
 		if (due) {
 			blendCount = 0;
 			if (n == 1) {
-				return defColor; // the only frame since the last refresh
+				return picture(); // the only frame since the last refresh
 			}
 		}
 		try {
-			if (blendPipe == 0L) {
-				ByteBuffer err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
-				long lib = objc_msgSend(device, sel("newLibraryWithSource:options:error:"), nsString(BLEND_SRC), 0L, Objc.address(err));
-				if (lib == 0L) {
-					throw new IllegalStateException("blend shader: " + string(send(err.getLong(0), "localizedDescription")));
-				}
-				long pd = send(send(cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
-				send(pd, "setVertexFunction:", send(lib, "newFunctionWithName:", nsString("gbvert")));
-				send(pd, "setFragmentFunction:", send(lib, "newFunctionWithName:", nsString("gbfrag")));
-				long ca = attachment(pd);
-				send(ca, "setPixelFormat:", BGRA8);
-				send(ca, "setBlendingEnabled:", 1L);
-				send(ca, "setSourceRGBBlendFactor:", 11L); // blend colour
-				send(ca, "setDestinationRGBBlendFactor:", 12L); // one minus blend colour
-				send(ca, "setSourceAlphaBlendFactor:", 1L);
-				send(ca, "setDestinationAlphaBlendFactor:", 0L);
-				blendPipe = newPipeline(pd);
-				if (blendPipe == 0L) {
-					throw new IllegalStateException("blend pipeline");
-				}
-			}
 			if (blendTex == 0L || blendW != defW || blendH != defH) {
 				if (blendTex != 0L) {
 					send(blendTex, "release");
@@ -1237,27 +1614,396 @@ public final class MGL {
 				blendH = defH;
 				n = 1; // the old average was another size
 			}
-			long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
-			long ca = attachment(rpd);
-			send(ca, "setTexture:", blendTex);
-			send(ca, "setLoadAction:", n == 1 ? 0L : 1L); // the first frame replaces the average, later ones mix into it
-			send(ca, "setStoreAction:", 1L);
-			long e = send(cmd, "renderCommandEncoderWithDescriptor:", rpd);
-			objc_msgSend(e, S_RENDER_PIPELINE, blendPipe);
-			float w = 1f / Math.min(n, 16);
-			objc_msgSend(e, sel("setBlendColorRed:green:blue:alpha:"), w, w, w); // alpha is not used by the blend factors
-			objc_msgSend(e, S_FTEX, defColor, 0L);
-			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
-			send(e, "endEncoding");
-			if (n > 1) {
-				ftBlended++;
-			}
+			blendInto(blendTex, n);
 			return blendTex;
 		} catch (Throwable t) {
 			blendFailed = 1;
 			LOG.warn("Graft: frame blending switched off", t);
-			return defColor;
+			return picture();
 		}
+	}
+
+	/** Draws a texture of the target's size texel by texel, mixed in with the blend colour as its weight or replacing what is there. */
+	private static long copyPipeline(long mask, long depth, boolean mix) {
+		ByteBuffer err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
+		long lib = objc_msgSend(device, sel("newLibraryWithSource:options:error:"), nsString(BLEND_SRC), 0L, Objc.address(err));
+		if (lib == 0L) {
+			throw new IllegalStateException("blend shader: " + string(send(err.getLong(0), "localizedDescription")));
+		}
+		long pd = send(send(cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
+		send(pd, "setVertexFunction:", send(lib, "newFunctionWithName:", nsString("gbvert")));
+		send(pd, "setFragmentFunction:", send(lib, "newFunctionWithName:", nsString("gbfrag")));
+		long ca = attachment(pd);
+		send(ca, "setPixelFormat:", BGRA8);
+		send(ca, "setWriteMask:", mask);
+		if (mix) {
+			send(ca, "setBlendingEnabled:", 1L);
+			send(ca, "setSourceRGBBlendFactor:", 11L); // blend colour
+			send(ca, "setDestinationRGBBlendFactor:", 12L); // one minus blend colour
+			send(ca, "setSourceAlphaBlendFactor:", 1L);
+			send(ca, "setDestinationAlphaBlendFactor:", 0L);
+		}
+		if (depth != 0L) {
+			send(pd, "setDepthAttachmentPixelFormat:", depth);
+		}
+		return newPipeline(pd);
+	}
+
+	/** Mixes the finished frame into this texture as its n-th frame (weight 1/n; the first replaces what was there). */
+	private static void blendInto(long target, int n) {
+		if (blendPipe == 0L) {
+			blendPipe = copyPipeline(15L, 0, true);
+			if (blendPipe == 0L) {
+				throw new IllegalStateException("blend pipeline");
+			}
+		}
+		long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+		long ca = attachment(rpd);
+		send(ca, "setTexture:", target);
+		send(ca, "setLoadAction:", n == 1 ? 0L : 1L); // the first frame replaces the average, later ones mix into it
+		send(ca, "setStoreAction:", 1L);
+		long e = send(cmd, "renderCommandEncoderWithDescriptor:", rpd);
+		objc_msgSend(e, S_RENDER_PIPELINE, blendPipe);
+		float w = 1f / Math.min(n, 16);
+		objc_msgSend(e, sel("setBlendColorRed:green:blue:alpha:"), w, w, w); // alpha is not used by the blend factors
+		objc_msgSend(e, S_FTEX, picture(), 0L);
+		objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
+		send(e, "endEncoding");
+		if (n > 1) {
+			ftBlended++;
+		}
+	}
+
+	// lunar-async: presents on a thread of their own. nextDrawable blocks until the display has let go of a drawable, just
+	// after a refresh, and the render thread sat in it: with display-synced presents 32% of its time at two frames per
+	// refresh (3600x2200), 19% free running, 76% when the hand-over had slipped behind the refresh; and 45-85% of the time
+	// in the slowest 1% of the frames. Now the render thread draws the frame to show (the running average with
+	// frameBlend) into one of three textures, signals an event at the end of the frame's command buffer, commits and goes
+	// on. The present thread waits for the drawable, draws the newest finished texture into it and presents, on a command
+	// queue of its own so that it does not wait behind the next frame. Which frame is shown, and when it is handed over,
+	// is decided as before (presentDue, the grid); a frame the display had no drawable for before the next one came is
+	// replaced by that one. With vsync on, or presentSync=false, presents stay on the render thread. asyncPresent in
+	// config/graft.properties (re-read live), -Dgraft.asyncPresent.
+	static boolean paceAsync = !"false".equals(System.getProperty("graft.asyncPresent"));
+	private static final Object AP = new Object(), AP_LAYER = new Object(); // the slots; held from nextDrawable to the present's commit
+	private static final long[] apTex = new long[3], apVal = new long[3], apTag = new long[3], apUntil = new long[3];
+	static int apReady = -1, apReading = -1, apCur = -1; // slot to show next, slot the GPU copies from, slot being filled
+	private static int apW, apH;
+	private static long apQueue, apEvent, apSerial, apHold;
+	static volatile long apBlock; // the present thread's last wait for a drawable
+	static volatile boolean apFailed;
+	private static Thread apThread;
+	static int ftReplaced;
+
+	private static boolean apOn() {
+		return paceAsync && paceDispSync && !vsync && PRESENT_PACING && !paceSplit && !apFailed;
+	}
+
+	// lunar-lend: the picture of a frame to show is the game's own framebuffer texture (see windowCopy), and drawing it into
+	// a slot was a full-screen pass for nothing but to keep it: 0.17 ms at 3600x2200, once per refresh. So the slot takes the
+	// texture itself and the framebuffer gets the slot's old one, but only once something writes to it: until then it still
+	// reads the picture. The game starts every frame with a clear, and then nothing needs to be copied at all; own() is
+	// called before every other write and copies first. One texture at a time. Not with frameBlend, which mixes in the slot.
+	// -Dgraft.lendFrame=false.
+	private static final boolean LEND = !"false".equals(System.getProperty("graft.lendFrame"));
+	private static Tex winOwner, lentTex; // the texture winTex belongs to; the one whose Metal texture a slot has too
+	private static long lentMtl, lentSpare; // what it had when it was lent; what it gets
+	static int ftLent, ftLentCopies;
+
+	/** Gives the window's picture to the slot being filled. False = not possible, it has to be drawn. */
+	private static boolean lend() {
+		if (lentTex != null && apTex[apCur] == lentMtl) { // this slot has been shown and is still the framebuffer's texture
+			if (winTex == lentMtl) {
+				return true; // the same picture again: it is in there
+			}
+			own(lentTex, false);
+		}
+		Tex t = winOwner;
+		if (!LEND || winTex == 0L || t == null || t.mtl != winTex || t.levels != 1 || t.format != BGRA8 || t.w != defW || t.h != defH) {
+			return false;
+		}
+		if (lentTex != null) {
+			if (lentTex == t) {
+				return false; // nothing has been drawn since: a slot has this very texture already
+			}
+			own(lentTex, false);
+		}
+		lentSpare = apTex[apCur] != 0L ? apTex[apCur] : newTexture(defW, defH, 1, BGRA8);
+		if (lentSpare == 0L) {
+			return false;
+		}
+		lentTex = t;
+		lentMtl = t.mtl;
+		apTex[apCur] = send(t.mtl, "retain");
+		ftLent++;
+		return true;
+	}
+
+	/** Before this texture is written to: if a slot has it, it gets another; cleared = nothing of what is in it is needed. */
+	private static void own(Tex t, boolean cleared) {
+		if (t == null || t != lentTex) {
+			return;
+		}
+		lentTex = null;
+		if (!cleared) {
+			// In a command buffer of its own, before the open one: the picture is finished, and no open pass is disturbed.
+			long cb = send(queue, "commandBuffer"), b = send(cb, "blitCommandEncoder");
+			Objc.texToTex(b, t.mtl, 0, 0, t.w, t.h, lentSpare, 0, 0, 0);
+			send(b, "endEncoding");
+			send(cb, "commit");
+			ftLentCopies++;
+		}
+		send(t.mtl, "release");
+		t.mtl = lentSpare;
+		lentSpare = 0L;
+		dirty |= D_TEX;
+	}
+
+	/** own() for what the draw framebuffer draws into. */
+	private static void ownTargets(boolean cleared) {
+		if (lentTex == null || drawFb == 0) {
+			return;
+		}
+		Fbo f = fbos.get(drawFb);
+		for (int k = 0; f != null && k < f.draw.length && k < 8; k++) {
+			if (f.draw[k] >= 0) {
+				own(textures.get(f.color[f.draw[k]]), cleared);
+			}
+		}
+	}
+
+	/** This texture gets new memory or goes away: the one that waited for it is not needed. */
+	private static void unlend(Tex t) {
+		if (t != null && t == lentTex) {
+			lentTex = null;
+			send(lentSpare, "release");
+			lentSpare = 0L;
+		}
+	}
+
+	/** A slot neither waiting to be shown nor being read; there always is one while none is being filled. */
+	static int apFree() {
+		synchronized (AP) {
+			for (int i = 0; i < 3; i++) {
+				if (i != apReady && i != apReading) {
+					return i;
+				}
+			}
+		}
+		throw new IllegalStateException("no free slot");
+	}
+
+	/** Render thread, before the commit: draws the frame into the slot being filled. False = not available, present as before. */
+	private static boolean apFrame(boolean due) {
+		try {
+			boolean mix = blendOn && blendFailed == 0;
+			if (!due && !mix) {
+				return true; // dropped
+			}
+			if (apQueue == 0L) {
+				apQueue = send(device, "newCommandQueue");
+				apEvent = send(device, "newEvent");
+				if (apQueue == 0L || apEvent == 0L) {
+					throw new IllegalStateException("no command queue or event");
+				}
+			}
+			if (apW != defW || apH != defH) {
+				synchronized (AP_LAYER) { // the present thread is not between picking a texture and committing (its command buffer retains it)
+					synchronized (AP) {
+						apReady = apCur = -1;
+						for (int i = 0; i < 3; i++) {
+							if (apTex[i] != 0L) {
+								send(apTex[i], "release");
+								apTex[i] = 0L;
+							}
+						}
+					}
+				}
+				apW = defW;
+				apH = defH;
+			}
+			if (apCur < 0) {
+				apCur = apFree();
+				blendCount = 0;
+			}
+			if (mix && lentTex != null) {
+				own(lentTex, false); // frameBlend was switched on: nothing is mixed into a texture the game has
+			}
+			if (mix || !lend()) {
+				if (apTex[apCur] == 0L) {
+					apTex[apCur] = newTexture(defW, defH, 1, BGRA8);
+				}
+				blendInto(apTex[apCur], mix ? ++blendCount : 1);
+			}
+			if (due) {
+				send(cmd, "encodeSignalEvent:value:", apEvent, apVal[apCur] = ++apSerial);
+			}
+			return true;
+		} catch (Throwable t) {
+			apFailed = true;
+			blendCount = 0;
+			LOG.warn("Graft: presents stay on the render thread", t);
+			return false;
+		}
+	}
+
+	/** Render thread, after the commit: the filled slot is the one to show next. */
+	static void apPublish(long tag) {
+		synchronized (AP) {
+			if (apReady >= 0) {
+				ftReplaced++;
+			}
+			apTag[apCur] = tag;
+			apUntil[apCur] = apHold;
+			apHold = 0L;
+			apReady = apCur;
+			apCur = -1;
+			if (apThread == null) {
+				apThread = new Thread(MGL::apRun, "Graft present"); // a method reference: no new class file
+				apThread.setDaemon(true);
+				apThread.start();
+			}
+			AP.notifyAll();
+		}
+	}
+
+	private static void apRun() {
+		boolean raised = false;
+		try {
+			while (!apFailed) {
+				synchronized (AP) {
+					while (apReady < 0) {
+						AP.wait();
+					}
+				}
+				if (raised != prioOn) {
+					raised = prioOn;
+					prioSet(raised);
+				}
+				if (!apPresent()) {
+					synchronized (AP) {
+						AP.wait(5L); // no drawable (window not on screen): the game goes on, the newest frame stays ready
+					}
+				}
+			}
+		} catch (Throwable t) {
+			apFailed = true;
+			LOG.warn("Graft: present thread stopped, presents go back to the render thread", t);
+		}
+	}
+
+	/** Present thread: shows the newest finished frame in the next drawable. */
+	static boolean apPresent() {
+		long p = objc_autoreleasePoolPush(), cb = 0L;
+		try {
+			synchronized (AP_LAYER) {
+				long from = System.nanoTime();
+				long drawable = send(layer, "nextDrawable");
+				apBlock = System.nanoTime() - from;
+				if (drawable == 0L) {
+					return false;
+				}
+				int s;
+				long until;
+				synchronized (AP) {
+					s = apReading = apReady;
+					apReady = -1;
+					until = s < 0 ? 0L : apUntil[s];
+				}
+				if (s < 0) {
+					return true; // a resize took it back
+				}
+				while (System.nanoTime() < until) {
+					Thread.yield(); // see paceDue: handed over once the moment around the refresh is past
+				}
+				cb = send(send(apQueue, "commandBuffer"), "retain");
+				send(cb, "encodeWaitForEvent:value:", apEvent, apVal[s]);
+				presentPass(cb, drawable, apTex[s]);
+				if (apTag[s] >= 0L) {
+					Pt.mark(drawable, apTag[s]);
+				}
+				send(cb, "presentDrawable:", drawable);
+				send(cb, "commit");
+			}
+			send(cb, "waitUntilCompleted"); // the slot can be drawn into again
+			return true;
+		} finally {
+			synchronized (AP) {
+				apReading = -1;
+			}
+			if (cb != 0L) {
+				send(cb, "release");
+			}
+			objc_autoreleasePoolPop(p);
+		}
+	}
+
+	/** Draws this texture over the whole drawable (flipped: render targets keep GL's row order). */
+	private static void presentPass(long cb, long drawable, long shown) {
+		long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
+		long ca = attachment(rpd);
+		send(ca, "setTexture:", send(drawable, "texture"));
+		send(ca, "setLoadAction:", 0L);
+		send(ca, "setStoreAction:", 1L);
+		long e = send(cb, "renderCommandEncoderWithDescriptor:", rpd);
+		objc_msgSend(e, S_RENDER_PIPELINE, presentPipe);
+		objc_msgSend(e, S_FTEX, shown, 0L);
+		objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
+		send(e, "endEncoding");
+	}
+
+	// lunar-prio: renderPriority=true in config/graft.properties puts the render thread and the present thread at a fixed
+	// priority of 45, above the game's other threads. HotSpot ignores Thread.setPriority on macOS: every Java thread, the
+	// chunk builders and the collector included, runs at 31. Measured outside the game with 14 busy threads: slowest 1% of
+	// 0.7 ms pieces of work 2.6 -> 0.9 ms and 3.9 -> 1.7 ms, but the median 8-25% longer; without load no difference.
+	// Off unless asked for: whether the median matters in the game has to be measured there.
+	static boolean prioOn = "true".equals(System.getProperty("graft.renderPriority"));
+	private static boolean prioIs;
+
+	private static void prioSet(boolean on) {
+		try {
+			if (!Objc.threadPriority(on ? 45 : 0)) {
+				LOG.warn("Graft: thread priority not changed");
+			}
+		} catch (Throwable t) {
+			LOG.warn("Graft: no thread priority: {}", t.toString());
+		}
+	}
+
+	/**
+	 * lunar-glass: the picture of the bound framebuffer with everything drawn so far in it, for a pass outside the GL state:
+	 * {texture, pixel format, width, height, viewport x, y, width, height}. The render pass is ended, the next GL draw
+	 * starts a new one and sends its whole state again. False = nothing there to draw on.
+	 */
+	static boolean target(long[] out) {
+		flushBatch();
+		flushWindow();
+		long t = 0L;
+		int format = BGRA8;
+		if (drawFb == 0) {
+			t = fbColor(0); // with a held clear applied
+		} else {
+			Fbo f = fbos.get(drawFb);
+			Tex c = f == null || f.draw.length == 0 || f.draw[0] < 0 ? null : textures.get(f.color[f.draw[0]]);
+			if (c != null) {
+				own(c, false); // lunar-lend
+				t = c.mtl;
+				format = c.format;
+			}
+		}
+		endEncoders();
+		if (t == 0L) {
+			return false;
+		}
+		out[0] = t;
+		out[1] = format;
+		out[2] = send(t, "width");
+		out[3] = send(t, "height");
+		out[4] = vx;
+		out[5] = vy;
+		out[6] = vw;
+		out[7] = vh;
+		return true;
 	}
 
 	static void present() {
@@ -1266,11 +2012,30 @@ public final class MGL {
 			return;
 		}
 		syncDefault();
-		cmd();
+		passCmd();
+		if (heldWindow != 0 && winTex == 0L) {
+			applyClear(0); // cleared and nothing drawn into it since
+		}
 		endEncoders();
 		long ftT0 = System.nanoTime(); // lunar-perf: frame-time recorder (three clock reads a frame)
+		if (prioIs != prioOn) { // lunar-prio
+			prioIs = prioOn;
+			prioSet(prioIs);
+		}
+		boolean async = apOn(); // lunar-async: the present thread takes the drawable
 		boolean due = presentDue(ftT0); // lunar-perf: see presentDue
-		long shown = blendFrame(due); // lunar-blend
+		boolean mix = blendOn && blendFailed == 0;
+		boolean unseen = skipNow && async && !due && !mix && !cmdOther && cmdColor != 0L && heldCbs < HELD; // lunar-unseen
+		skipNow = skipOn && async && !mix; // the next frame's
+		async = async && apFrame(due);
+		unseen &= async; // not when the present thread has just been given up
+		if (!async && apCur >= 0) { // switched off with a slot half filled: neither average goes on from there
+			apCur = -1;
+			blendCount = 0;
+		}
+		boolean handed = async && due;
+		long shown = async ? 0L : blendFrame(due); // lunar-blend
+		due &= !async;
 		long ndFrom = due ? System.nanoTime() : 0L;
 		long drawable = due ? send(layer, "nextDrawable") : 0L;
 		long ftT1 = System.nanoTime(); // lunar-perf
@@ -1283,47 +2048,49 @@ public final class MGL {
 		}
 		if (drawable != 0L) {
 			ftPresented++; // lunar-perf
-			long rpd = send(cls("MTLRenderPassDescriptor"), "renderPassDescriptor");
-			long ca = attachment(rpd);
-			send(ca, "setTexture:", send(drawable, "texture"));
-			send(ca, "setLoadAction:", 0L);
-			send(ca, "setStoreAction:", 1L);
-			long e = send(pc, "renderCommandEncoderWithDescriptor:", rpd);
-			objc_msgSend(e, S_RENDER_PIPELINE, presentPipe);
-			objc_msgSend(e, S_FTEX, shown, 0L);
-			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
-			send(e, "endEncoding");
+			presentPass(pc, drawable, shown);
 			if (ftData != null) {
 				Pt.mark(drawable, (long)ftFiles << 32 | ftCount); // lunar-pace: when it really appears on screen
 			}
 			send(pc, "presentDrawable:", drawable);
 		}
-		send(pc, "commit");
+		dropWindow(); // the command buffer keeps what it uses
+		if (heldOld || !unseen) {
+			sendHeld();
+		}
+		if (unseen) {
+			hold(cmd, cmdColor, cmdDepth);
+			heldOld = heldLast = true;
+			cmd = 0L;
+		} else {
+			send(pc, "commit");
+		}
 		long ftT2 = System.nanoTime(); // lunar-perf
 		int ftRow = ftData != null ? ftCount : -1;
+		if (handed) { // lunar-async
+			ftPresented++;
+			apPublish(ftRow < 0 ? -1L : (long)ftFiles << 32 | ftRow);
+		}
 		if (split) {
 			splitTrack(pc, ftT2, ftRow);
 		}
-		if (drawable != 0L && gridStart != 0L) {
+		if ((drawable != 0L || handed) && gridStart != 0L) {
 			// lunar-pace: the shown frame's work, for gridWait. Without the wait in nextDrawable: counted in, one blocked
 			// call made the lead a whole refresh interval, the hand-over then came after the refresh, where nextDrawable
 			// blocks every time, and the game stayed at one frame per refresh (measured: 120 fps, nextDrawable 90%).
-			gridBlock[gridWorkAt & 15] = paceDrawWait;
+			gridBlock[gridWorkAt & 15] = handed ? apBlock : paceDrawWait;
 			gridWork[gridWorkAt++ & 15] = ftT2 - gridStart - paceDrawWait;
 		}
 		long gridFrom = gridStart != 0L ? gridStart : paceBegan; // lunar-pace: this frame's own work, for gridPick
 		gridCpuLast = gridFrom == 0L ? 0L : ftT0 - gridFrom + (ftT2 - ftT1);
-		ftFlags = (drawable != 0L ? 1 : 0) | (due && drawable == 0L ? 2 : 0) | (split ? 4 : 0) | (gridStart != 0L ? gridK << 8 : 0);
+		ftFlags = (drawable != 0L || handed ? 1 : 0) | (due && drawable == 0L ? 2 : 0) | (split ? 4 : 0) | (gridStart != 0L ? gridK << 8 : 0);
 		frameCmd[frame] = cmd;
 		frameCommit[frame] = ftT2;
-		frameShown[frame] = drawable != 0L && !split;
+		frameShown[frame] = (drawable != 0L || handed) && !split;
 		frameRow[frame] = ftRow;
 		frameFile[frame] = ftFiles;
 		cmd = 0L;
-		frame = (frame + 1) % frames;
-		if (frameCmd[frame] != 0L) {
-			retire(frame); // lunar-pace: was waitUntilCompleted + release here
-		}
+		nextSlot();
 		for (int i = 0; i < 4; i++) {
 			splitDone(i, false);
 		}
@@ -1332,7 +2099,13 @@ public final class MGL {
 			ftRings.get(i).used = 0;
 		}
 		ringIdx = 0;
-		objc_autoreleasePoolPop(pool);
+		partRings[frame].used = 0;
+		if (poolThread == Thread.currentThread()) {
+			objc_autoreleasePoolPop(pool);
+		} else { // another thread initialized this class: its pool is left alone
+			LOG.warn("Graft: the renderer was started by another thread than {}", Thread.currentThread().getName());
+			poolThread = Thread.currentThread();
+		}
 		pool = objc_autoreleasePoolPush();
 		frameNumber++;
 		trFrame(); // lunar-trace
@@ -1348,7 +2121,7 @@ public final class MGL {
 		int srcRgb = 1, dstRgb = 0, srcA = 1, dstA = 0, blendEq = 0x8006, colorMask = 15;
 		int alphaFunc = 0x207, depthFunc = 0x201, cullFace = 0x405, fogMode = 0x800;
 		boolean depthMask = true;
-		float alphaRef, polyFactor, polyUnits, fogStart, fogEnd = 1, fogDensity = 1;
+		float alphaRef, polyFactor, polyUnits, fogStart, fogEnd = 1, fogDensity = 1, pointSize = 1;
 		float[] fogColor = new float[4], l0dir = {0, 0, 1, 0}, l1dir = {0, 0, 1, 0}, l0diff = {1, 1, 1, 1}, l1diff = new float[4],
 			l0amb = new float[4], l1amb = new float[4], modelAmb = {0.2f, 0.2f, 0.2f, 1};
 		int[] env = {0x2100, 0x2100, 0x2100, 0x2100}, comb = {0x2100, 0x2100, 0x2100, 0x2100};
@@ -1385,29 +2158,33 @@ public final class MGL {
 			}
 		}
 
-		State copy() {
-			State s = new State();
-			s.otherCaps = otherCaps.clone(); s.otherCount = otherCount; // lunar-compat
+		/** All of this state into s (a State from an earlier glPopAttrib). */
+		State copyTo(State s) {
+			if (s.otherCaps.length != otherCaps.length) { // lunar-compat
+				s.otherCaps = new int[otherCaps.length];
+			}
+			System.arraycopy(otherCaps, 0, s.otherCaps, 0, otherCaps.length);
+			s.otherCount = otherCount;
 			s.blend = blend; s.alphaTest = alphaTest; s.depthTest = depthTest; s.cull = cull; s.fog = fog;
 			s.lighting = lighting; s.light0 = light0; s.light1 = light1; s.polyOffset = polyOffset; s.scissorTest = scissorTest;
-			s.tex2d = tex2d.clone();
 			s.srcRgb = srcRgb; s.dstRgb = dstRgb; s.srcA = srcA; s.dstA = dstA; s.blendEq = blendEq; s.colorMask = colorMask;
 			s.alphaFunc = alphaFunc; s.depthFunc = depthFunc; s.cullFace = cullFace; s.fogMode = fogMode; s.depthMask = depthMask;
 			s.alphaRef = alphaRef; s.polyFactor = polyFactor; s.polyUnits = polyUnits;
-			s.fogStart = fogStart; s.fogEnd = fogEnd; s.fogDensity = fogDensity;
-			s.fogColor = fogColor.clone(); s.l0dir = l0dir.clone(); s.l1dir = l1dir.clone(); s.l0diff = l0diff.clone();
-			s.l1diff = l1diff.clone(); s.l0amb = l0amb.clone(); s.l1amb = l1amb.clone(); s.modelAmb = modelAmb.clone();
-			s.env = env.clone(); s.comb = comb.clone();
-			s.envColor = new float[UNITS][];
-			for (int i = 0; i < UNITS; i++) {
-				s.envColor[i] = envColor[i].clone();
+			s.fogStart = fogStart; s.fogEnd = fogEnd; s.fogDensity = fogDensity; s.pointSize = pointSize;
+			for (int i = 0; i < 4; i++) {
+				s.fogColor[i] = fogColor[i]; s.l0dir[i] = l0dir[i]; s.l1dir[i] = l1dir[i]; s.l0diff[i] = l0diff[i];
+				s.l1diff[i] = l1diff[i]; s.l0amb[i] = l0amb[i]; s.l1amb[i] = l1amb[i]; s.modelAmb[i] = modelAmb[i];
+			}
+			for (int u = 0; u < UNITS; u++) {
+				s.tex2d[u] = tex2d[u]; s.env[u] = env[u]; s.comb[u] = comb[u];
+				System.arraycopy(envColor[u], 0, s.envColor[u], 0, 4);
 			}
 			return s;
 		}
 	}
 
 	private static State st = new State();
-	private static final ArrayList<State> attribStack = new ArrayList<State>();
+	private static final ArrayList<State> attribStack = new ArrayList<State>(), attribFree = new ArrayList<State>();
 	private static int unit, clientUnit;
 
 	/** The active unit for fixed-function state (units above 3 only bind textures for shader programs). */
@@ -1444,7 +2221,9 @@ public final class MGL {
 		}
 	}
 
+	/** The current matrix, to be changed. */
 	private static float[] mat() {
+		dirty |= matrixMode == 0x1701 || matrixMode == 0x1702 ? D_PT : D_XF;
 		switch (matrixMode) {
 			case 0x1701: return prStack[prTop];
 			case 0x1702: return texStack[fx()][texTop[fx()]];
@@ -1469,6 +2248,86 @@ public final class MGL {
 		mul(m, m, b);
 	}
 
+	// ---------------------------------------------------------------- dirty state and small maps
+
+	// lunar-cpu: what prepare() has to look at again. A setter only marks its group; prepare() then compares the group's
+	// values with what the encoder already has and sends the differences. A new encoder, glPopAttrib and a switch between
+	// fixed function and a program mark everything.
+	private static final int D_XF = 1, D_VS = 2, D_FS = 4, D_TEX = 8, D_PIPE = 16, D_DYN = 32, D_CONST = 64, D_PT = 128, D_ALL = 255;
+	private static int dirty = D_ALL;
+
+	/** int -> object, open addressing, no boxing (GL names; Lunar's buffer names run into the millions). */
+	static final class IntMap<V> {
+		private int[] keys = new int[64];
+		private Object[] vals = new Object[64];
+		private int size;
+
+		private static int slot(int key, int mask) {
+			int h = key * 0x9E3779B9;
+			return (h ^ h >>> 16) & mask;
+		}
+
+		@SuppressWarnings("unchecked")
+		V get(int key) {
+			Object[] v = vals;
+			int mask = v.length - 1;
+			for (int i = slot(key, mask); v[i] != null; i = i + 1 & mask) {
+				if (keys[i] == key) {
+					return (V)v[i];
+				}
+			}
+			return null;
+		}
+
+		void put(int key, V value) {
+			int mask = vals.length - 1, i = slot(key, mask);
+			for (; vals[i] != null; i = i + 1 & mask) {
+				if (keys[i] == key) {
+					vals[i] = value;
+					return;
+				}
+			}
+			keys[i] = key;
+			vals[i] = value;
+			if (++size * 2 > vals.length) {
+				int[] k = keys;
+				Object[] v = vals;
+				keys = new int[k.length * 2];
+				vals = new Object[v.length * 2];
+				mask = vals.length - 1;
+				for (int j = 0; j < v.length; j++) {
+					if (v[j] != null) {
+						for (i = slot(k[j], mask); vals[i] != null; i = i + 1 & mask) {
+						}
+						keys[i] = k[j];
+						vals[i] = v[j];
+					}
+				}
+			}
+		}
+
+		@SuppressWarnings("unchecked")
+		V remove(int key) {
+			int mask = vals.length - 1, i = slot(key, mask);
+			for (; vals[i] != null && keys[i] != key; i = i + 1 & mask) {
+			}
+			Object old = vals[i];
+			if (old == null) {
+				return null;
+			}
+			size--;
+			for (int j = i + 1 & mask; vals[j] != null; j = j + 1 & mask) { // close the gap: no tombstones
+				if ((j - slot(keys[j], mask) & mask) >= (j - i & mask)) {
+					keys[i] = keys[j];
+					vals[i] = vals[j];
+					i = j;
+				}
+			}
+			vals[i] = null;
+			return (V)old;
+		}
+	}
+
 	// ---------------------------------------------------------------- display lists
 
 	private interface Op {
@@ -1481,18 +2340,14 @@ public final class MGL {
 		long buf;
 	}
 
-	private static final HashMap<Integer, DList> lists = new HashMap<Integer, DList>();
+	private static final IntMap<DList> lists = new IntMap<DList>();
 	private static int nextList = 1;
 	private static DList rec;
+	private static ByteBuffer recData;
 	private static int recId;
 
+	/** Adds to the list being compiled. Callers test rec first: the Op (a garbage object per GL call) is only made while compiling. */
 	private static boolean record(Op op) {
-		if (batchCount > 0) {
-			flushBatch();
-		}
-		if (rec == null) {
-			return false;
-		}
 		rec.ops.add(op);
 		return true;
 	}
@@ -1504,6 +2359,7 @@ public final class MGL {
 		int w, h, levels, format = BGRA8;
 		int minF = 0x2702, magF = 0x2601, wrapS = 0x2901, wrapT = 0x2901, maxLevel = 1000, compareMode, compareFunc = 0x203, aniso = 1;
 		long sampler, compareSampler;
+		int readPass; // lunar-park: the last pass that sampled it
 	}
 
 	/** GL internal format -> Metal pixel format (colors round up to 4 channels where Metal has no 3-channel format). */
@@ -1527,14 +2383,15 @@ public final class MGL {
 		}
 	}
 
-	private static final HashMap<Integer, Tex> textures = new HashMap<Integer, Tex>();
-	private static final HashMap<Integer, Long> samplers = new HashMap<Integer, Long>();
+	private static final IntMap<Tex> textures = new IntMap<Tex>();
+	private static final IntMap<Long> samplers = new IntMap<Long>();
 	private static int nextTex = 1, proxyW, proxyH;
 
 	private static Tex tex(int id) {
 		Tex t = textures.get(id);
 		if (t == null && id != 0) {
 			textures.put(id, t = new Tex());
+			dirty |= D_TEX;
 		}
 		return t;
 	}
@@ -1618,10 +2475,13 @@ public final class MGL {
 			int levels = t.maxLevel < 1000 ? Math.min(t.maxLevel + 1, mipCount(w, h)) : 1, pf = pixelFormat(internal);
 			if (t.mtl == 0L || t.w != w || t.h != h || t.levels != levels || t.format != pf) {
 				if (t.mtl != 0L) {
+					flushClears();
+					unlend(t); // lunar-lend
 					send(t.mtl, "release");
 				}
 				t.format = pf;
 				t.mtl = newTexture(w, h, levels, pf);
+				dirty |= D_TEX;
 				t.w = w;
 				t.h = h;
 				t.levels = levels;
@@ -1638,6 +2498,7 @@ public final class MGL {
 		if (t == null || t.mtl == 0L || level >= t.levels || pixels == null || w <= 0 || h <= 0) {
 			return;
 		}
+		own(t, false); // lunar-lend
 		ftUploads++; // lunar-perf: counters for the frame-time recorder
 		ftUploadPx += (long)w * h; // lunar-perf
 		if (format == 0x1903 && type == 0x1401 && (t.format == 10 || t.format == BGRA8)) { // lunar-compat: GL_RED bytes
@@ -1749,19 +2610,94 @@ public final class MGL {
 		long len = (long)w * h * 4;
 		long buf = objc_msgSend(device, sel("newBufferWithLength:options:"), len, 0L);
 		Objc.texToBuf(blit(), mtl, level, x, y, w, h, buf, 0, w * 4L, len);
+		boolean swapped = swizzle && swapOnGpu(buf, w, h);
 		finish();
-		ByteBuffer src = Objc.wrap(send(buf, "contents"), len);
-		ByteBuffer out = Objc.wrap(dst, len);
-		out.put(src);
-		if (swizzle) {
-			for (int i = 0; i < len; i += 4) {
-				byte r = out.get(i);
-				out.put(i, out.get(i + 2));
-				out.put(i + 2, r);
-			}
-		}
+		Objc.memcpy(dst, send(buf, "contents"), len);
 		send(buf, "release");
+		if (swizzle && !swapped) {
+			swapOnCpu(Objc.view(dst, len).asIntBuffer(), new int[4096]);
+		}
 	}
+
+	private static void swapOnCpu(IntBuffer px, int[] part) {
+		for (int at = 0, n = px.capacity(); at < n; at += part.length) {
+			int c = Math.min(part.length, n - at);
+			px.position(at);
+			px.get(part, 0, c);
+			swap(part, c);
+			px.position(at);
+			px.put(part, 0, c);
+		}
+	}
+
+	private static void swap(int[] a, int n) {
+		for (int i = 0; i < n; i++) {
+			int p = a[i];
+			a[i] = p & 0xFF00FF00 | p >>> 16 & 0xFF | (p & 0xFF) << 16;
+		}
+	}
+
+	// lunar-readback: BGRA <-> RGBA of a read-back buffer on the GPU. Read-backs are rare (a screenshot, a replay mod's
+	// thumbnail), so the Java loop over the bytes ran uncompiled: about 27 ms of a 50 ms freeze at 3600x2200.
+	private static final String SWAP_SRC = "#include <metal_stdlib>\nusing namespace metal;\n"
+		+ "kernel void gswap(device uchar4* p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] = p[i].zyxw; }\n";
+	private static final int SWAP_MIN = 64 * 64; // pixels; below it the loop is quicker than another encoder
+	private static volatile long swapPipe; // 0 = not built (yet): swap on the CPU
+	private static ByteBuffer swapSizes;
+
+	/** Builds the swap in the background, because the compile takes about 60 ms. */
+	private static void buildSwap() {
+		// two MTLSize arguments: arm64 passes structs over 16 bytes by address, x86-64 does not
+		if (!"aarch64".equals(System.getProperty("os.arch"))) {
+			return;
+		}
+		Thread t = new Thread("Graft read-back shader") {
+			@Override
+			public void run() {
+				long pool = Objc.objc_autoreleasePoolPush();
+				try {
+					ByteBuffer err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
+					long lib = objc_msgSend(device, sel("newLibraryWithSource:options:error:"), nsString(SWAP_SRC), 0L, Objc.address(err));
+					long fn = lib == 0L ? 0L : send(lib, "newFunctionWithName:", nsString("gswap"));
+					if (fn != 0L) {
+						swapPipe = objc_msgSend(device, sel("newComputePipelineStateWithFunction:error:"), fn, Objc.address(err));
+						send(fn, "release");
+					}
+					if (lib != 0L) {
+						send(lib, "release");
+					}
+				} catch (Throwable e) {
+					LOG.warn("Graft: read-backs swap their colours on the CPU", e);
+				} finally {
+					Objc.objc_autoreleasePoolPop(pool);
+				}
+			}
+		};
+		t.setDaemon(true);
+		t.start();
+	}
+
+	/** Encodes the swap behind the copy into buf. False = the caller has to swap. */
+	private static boolean swapOnGpu(long buf, int w, int h) {
+		long pipe = swapPipe;
+		if (pipe == 0L || (long)w * h < SWAP_MIN) {
+			return false;
+		}
+		if (swapSizes == null) {
+			swapSizes = ByteBuffer.allocateDirect(48).order(ByteOrder.nativeOrder());
+		}
+		endEncoders();
+		long enc = send(cmd(), "computeCommandEncoder");
+		send(enc, "setComputePipelineState:", pipe);
+		objc_msgSend(enc, sel("setBuffer:offset:atIndex:"), buf, 0L, 0L);
+		swapSizes.putLong(0, (long)w * h).putLong(8, 1L).putLong(16, 1L);
+		swapSizes.putLong(24, send(pipe, "threadExecutionWidth")).putLong(32, 1L).putLong(40, 1L);
+		long at = Objc.address(swapSizes);
+		send(enc, "dispatchThreads:threadsPerThreadgroup:", at, at + 24);
+		send(enc, "endEncoding");
+		return true;
+	}
+
 
 	// ---------------------------------------------------------------- buffers, framebuffers
 
@@ -1780,7 +2716,7 @@ public final class MGL {
 		int[] draw = {0}; // glDrawBuffers: attachment index per fragment output, -1 = GL_NONE
 	}
 
-	private static final HashMap<Integer, Vbo> vbos = new HashMap<Integer, Vbo>();
+	private static final IntMap<Vbo> vbos = new IntMap<Vbo>();
 	private static final HashMap<Integer, Fbo> fbos = new HashMap<Integer, Fbo>();
 	private static final HashMap<Integer, Long> renderbuffers = new HashMap<Integer, Long>();
 	private static int nextBuffer = 1, nextFbo = 1, nextRb = 1, arrayBuffer, drawFb, readFb, boundRb;
@@ -1789,6 +2725,10 @@ public final class MGL {
 	private static long fbColor(int fb) {
 		if (fb == 0) {
 			syncDefault();
+			flushWindow();
+			if (heldWindow != 0) {
+				applyClear(0);
+			}
 			return defColor;
 		}
 		Fbo f = fbos.get(fb);
@@ -1799,6 +2739,10 @@ public final class MGL {
 	private static long fbDepth(int fb) {
 		if (fb == 0) {
 			syncDefault();
+			flushWindow();
+			if (heldWindow != 0) {
+				applyClear(0);
+			}
 			return defDepth;
 		}
 		Fbo f = fbos.get(fb);
@@ -1819,7 +2763,48 @@ public final class MGL {
 
 	/** Starts a render pass on the draw framebuffer, clearing what is asked. Returns false if it has no color. */
 	private static boolean beginPass(boolean clearC, boolean clearD) {
-		endEncoders();
+		if (winTex != 0L) { // lunar-window
+			flushWindow();
+			if (drawFb == 0 && !clearC && !clearD) {
+				return true; // the pass it began goes on
+			}
+		}
+		double cr = clearR, cg = clearG, cb = clearB, ca0 = clearA, cd = clearDepth;
+		int held = drawFb == 0 ? heldWindow : drawFb == heldFb ? heldMask : 0;
+		if (held != 0) { // lunar-gpu: the pass starts with the clear glClear held back (see holdClear)
+			double[] h = drawFb == 0 ? heldWindowColor : heldColor;
+			if ((held & 0x4000) != 0 && !clearC) {
+				clearC = true;
+				cr = h[0];
+				cg = h[1];
+				cb = h[2];
+				ca0 = h[3];
+			}
+			if ((held & 0x100) != 0 && !clearD) {
+				clearD = true;
+				cd = drawFb == 0 ? heldWindowDepth : heldDepth;
+			}
+			if (drawFb == 0) {
+				heldWindow = 0;
+			} else {
+				heldFb = heldMask = 0;
+			}
+		}
+		ownTargets(clearC);
+		if (parkEnc != 0L && drawFb == parkFb && !clearC && !clearD) {
+			resume();
+			return true;
+		}
+		if (canPark(drawFb)) { // lunar-park
+			if (parkEnc == 0L && renc != 0L) {
+				park();
+			} else {
+				endPass();
+			}
+		} else {
+			endEncoders();
+		}
+		boolean solo = cmd == 0L;
 		if (drawFb == 0) {
 			syncDefault(); // may recreate the default targets (window resized): before reading them
 		}
@@ -1864,7 +2849,7 @@ public final class MGL {
 				if (c != null) {
 					Objc.clearColor(ca, c[0], c[1], c[2], c[3]);
 				} else {
-					Objc.clearColor(ca, clearR, clearG, clearB, clearA);
+					Objc.clearColor(ca, cr, cg, cb, ca0);
 				}
 			}
 		}
@@ -1874,17 +2859,37 @@ public final class MGL {
 			send(da, "setLoadAction:", clearD ? 2L : 1L);
 			send(da, "setStoreAction:", 1L);
 			if (clearD) {
-				objc_msgSend(da, sel("setClearDepth:"), clearDepth);
+				objc_msgSend(da, sel("setClearDepth:"), cd);
 			}
 		}
-		renc = send(cmd(), "renderCommandEncoderWithDescriptor:", rpd);
-		encGen++;
+		if (heldOld) {
+			passOver(passColor[0], depth, clearC && clearD);
+		}
+		passCmd();
+		if (encColors == 1 && !cmdOther && cmdColor == 0L) {
+			cmdColor = passColor[0];
+			cmdDepth = depth;
+		} else if (encColors != 1 || cmdColor != passColor[0] || cmdDepth != depth) {
+			cmdOther = true;
+		}
+		renc = send(cmd, "renderCommandEncoderWithDescriptor:", rpd);
+		passId = ++passes;
+		if (solo) {
+			soloPass = passId;
+		}
 		encFb = drawFb;
 		lastPassFb = drawFb;
 		encW = (int)send(size, "width");
 		encH = (int)send(size, "height");
 		encDepth = depth != 0L;
 		send(renc, "setFrontFacingWinding:", 0L); // GL's CCW front faces are clockwise after the y flip
+		freshEncoder();
+		return true;
+	}
+
+	/** Every state is sent again. */
+	private static void freshEncoder() {
+		encGen++;
 		curPipe = curDepthState = 0L;
 		java.util.Arrays.fill(curTex, -1L);
 		java.util.Arrays.fill(curSamp, -1L);
@@ -1895,7 +2900,203 @@ public final class MGL {
 		curVx = curVy = curVw = curVh = -1;
 		curSx = curSy = curSw = curSh = -1;
 		curBiasU = curBiasF = Float.NaN;
+		resync();
+	}
+
+	// ---------------------------------------------------------------- clears without a pass of their own (lunar-gpu)
+
+	// Every glClear used to end the render pass and start another, and each pass loads and stores the whole color and depth
+	// target. 1.8.9 with Lunar clears depth five times between the world and the end of the frame and clears both the window
+	// and the HUD framebuffer before switching away and back: 13 passes a frame. Now a depth-only clear of the framebuffer
+	// being drawn is a depth-only triangle in the open pass, and any other clear is held back and becomes the load action of
+	// the next pass on that framebuffer. A held clear is applied before anything can see or replace the target: endEncoders
+	// (every pass on another framebuffer, blit, read-back, present) for framebuffer objects, fbColor/fbDepth/present for the
+	// window (GL cannot sample it, so passes on other framebuffers may come first), and flushClears before attachments change.
+	private static final boolean MERGE_CLEARS = !"false".equals(System.getProperty("graft.mergeClears"));
+	private static int heldFb, heldMask, heldWindow; // glClear mask bits; heldFb 0 = none
+	private static final double[] heldColor = new double[4], heldWindowColor = new double[4];
+	private static double heldDepth, heldWindowDepth;
+	private static final HashMap<String, Long> clearPipes = new HashMap<String, Long>();
+	private static final ByteBuffer clearB4 = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+	private static final long clearAddr = Objc.address(clearB4);
+
+	private static void holdClear(boolean c, boolean d) {
+		if (drawFb != 0) {
+			flushWindow(); // lunar-window: before the texture it shows may be cleared
+			ownTargets(c); // lunar-lend: now, not when the clear runs: a copy or read-back may have looked the texture up by then
+		}
+		if (heldFb == 0 && parkEnc == 0L && renc != 0L && canPark(drawFb)) {
+			park(); // lunar-park: the clear is the start of a pass that may run first
+		} else if (heldFb != drawFb || drawFb == 0) { // the same framebuffer again: the later clear adds to (or replaces) the held one
+			endEncoders();
+		}
+		double[] color = drawFb == 0 ? heldWindowColor : heldColor;
+		if (c) {
+			color[0] = clearR;
+			color[1] = clearG;
+			color[2] = clearB;
+			color[3] = clearA;
+		}
+		int mask = (c ? 0x4000 : 0) | (d ? 0x100 : 0);
+		if (drawFb == 0) {
+			syncDefault(); // the window's size is read (render scale) before the held clear runs
+			if (c) {
+				dropWindow(); // lunar-window: covered
+			}
+			heldWindow |= mask;
+			heldWindowDepth = d ? clearDepth : heldWindowDepth;
+		} else {
+			heldFb = drawFb;
+			heldMask |= mask;
+			heldDepth = d ? clearDepth : heldDepth;
+		}
+	}
+
+	/** Runs the clear held for a framebuffer now, as a pass of its own. */
+	private static void applyClear(int fb) {
+		int draw = drawFb;
+		drawFb = fb;
+		if (!beginPass(false, false)) {
+			heldFb = heldMask = 0; // no attachments: nothing to clear
+		}
+		drawFb = draw;
+	}
+
+	/** Before attachments are replaced or deleted. */
+	private static void flushClears() {
+		if (heldFb != 0) {
+			endEncoders();
+		}
+		unpark();
+	}
+
+	/** Clears the depth buffer of the open pass. Like the load action it ignores the scissor, the viewport and the depth mask. */
+	private static boolean clearDepthInPass() {
+		String k = java.util.Arrays.toString(encFormats) + encColors;
+		Long p = clearPipes.get(k);
+		if (p == null) {
+			long pd = send(send(cls("MTLRenderPipelineDescriptor"), "alloc"), "init");
+			send(pd, "setVertexFunction:", clearVfn);
+			for (int i = 0; i < encColors; i++) {
+				if (encFormats[i] != 0) {
+					long ca = send(send(pd, "colorAttachments"), "objectAtIndexedSubscript:", i);
+					send(ca, "setPixelFormat:", encFormats[i]);
+					send(ca, "setWriteMask:", 0L);
+				}
+			}
+			send(pd, "setDepthAttachmentPixelFormat:", DEPTH32F);
+			clearPipes.put(k, p = newPipeline(pd));
+		}
+		if (p == 0L) {
+			return false;
+		}
+		long e = renc;
+		objc_msgSend(e, S_RENDER_PIPELINE, p);
+		objc_msgSend(e, S_DEPTH_STATE, depthState(1 | 7 << 1 | 16)); // always passes, writes
+		objc_msgSend(e, S_CULL, 0L);
+		Objc.viewport(e, 0, 0, encW, encH);
+		Objc.scissor(e, 0, 0, encW, encH);
+		objc_msgSend(e, S_BIAS, 0f, 0f, 0f);
+		clearB4.putFloat(0, (float)clearDepth);
+		objc_msgSend(e, S_VBYTES, clearAddr, 4L, 30L);
+		objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
+		curPipe = curDepthState = 0L; // the next draw sets its own state again
+		curCull = -1;
+		curVx = curVy = curVw = curVh = -1;
+		curSx = curSy = curSw = curSh = -1;
+		curBiasU = curBiasF = Float.NaN;
+		dirty |= D_DYN; // prepare() looks at those only when this is set
 		return true;
+	}
+
+	// ---------------------------------------------------------------- the window's picture (lunar-window)
+
+	// At the end of a frame the game draws its framebuffer over the whole window, one texel to one pixel, and does nothing
+	// more with either before it swaps. That was a full-screen pass with a depth buffer, only for the next pass (blend or
+	// present) to read the copy. windowCopy recognises the draw and keeps the texture as the window's picture (winTex, which
+	// blend and present then read); anything else that touches the window, or could change the texture, draws the copy first
+	// (flushWindow). After the swap the window's content is undefined in GL: here it is the clear held for it.
+	private static final boolean WINDOW_DIRECT = !"false".equals(System.getProperty("graft.windowDirect"));
+	private static long winTex, winPipe; // winTex is retained
+
+	/** True if these four vertices only copy a texture of the window's size over the window (alpha masked, as the game does it): kept, nothing is drawn. */
+	private static boolean windowCopy(int stride, int[] fmt, int[] off, long addr) {
+		Tex t = texOn(0);
+		if (t == null || t.w != defW || t.h != defH || t.format != BGRA8 || encFb == 0 && renc != 0L || Programs.current != null || layer == 0L
+			|| st.blend || st.alphaTest || st.depthTest || st.scissorTest || st.fog || st.lighting || st.colorMask != 7
+			|| texOn(1) != null || texOn(2) != null || envCode(0) != 3 || st.env[0] == 0x0104 || t.minF != 0x2600 && t.minF != 0x2601
+			|| vx != 0 || vy != 0 || vw != defW || vh != defH || fmt[POS] != 30 || fmt[TEX0] != 29) {
+			return false;
+		}
+		syncDefault();
+		if (t.w != defW || t.h != defH) {
+			return false;
+		}
+		ByteBuffer v = Objc.view(addr, 4L * stride);
+		mul(tmp2, prStack[prTop], mvStack[mvTop]);
+		float[] m = tmp2, x = texStack[0][texTop[0]];
+		int corners = 0;
+		for (int i = 0; i < 4; i++) {
+			int o = i * stride, p = o + off[POS], q = o + off[TEX0];
+			float px = v.getFloat(p), py = v.getFloat(p + 4), pz = v.getFloat(p + 8), tx = v.getFloat(q), ty = v.getFloat(q + 4);
+			float cx = m[0] * px + m[4] * py + m[8] * pz + m[12], cy = m[1] * px + m[5] * py + m[9] * pz + m[13];
+			float cz = m[2] * px + m[6] * py + m[10] * pz + m[14], cw = m[3] * px + m[7] * py + m[11] * pz + m[15];
+			float u = x[0] * tx + x[4] * ty + x[12], w = x[1] * tx + x[5] * ty + x[13];
+			int cu = Math.round(u), cv = Math.round(w);
+			// Within a hundredth of a pixel of the window's corner that belongs to this corner of the texture.
+			if (cu < 0 || cu > 1 || cv < 0 || cv > 1 || Math.abs(cw - 1F) > 1e-6F || Math.abs(cz) > 1F || Math.abs(cx - (2 * cu - 1)) * defW > 0.02F
+				|| Math.abs(cy - (2 * cv - 1)) * defH > 0.02F || Math.abs(u - cu) * defW > 0.01F || Math.abs(w - cv) * defH > 0.01F
+				|| !(fmt[COL] == 9 ? v.getInt(o + off[COL]) == -1 : fmt[COL] == 0 && color[0] == 1F && color[1] == 1F && color[2] == 1F)) {
+				return false;
+			}
+			corners |= cu + 2 * cv + 1 << 4 * i;
+		}
+		// Each corner once, in order around the window: counterclockwise (GL's front) or the other way.
+		boolean front = corners == 0x3421 || corners == 0x1342 || corners == 0x2134 || corners == 0x4213;
+		if (!front && (corners != 0x2431 && corners != 0x1243 && corners != 0x3124 && corners != 0x4312 || st.cull) || st.cull && st.cullFace != 0x405) {
+			return false;
+		}
+		endEncoders(); // the texture is finished: drawing into it again begins a pass, which flushes
+		dropWindow();
+		winTex = send(t.mtl, "retain");
+		winOwner = t;
+		if (TR != null) TR.println("    DRAW kept as the window's picture"); // lunar-trace
+		return true;
+	}
+
+	private static void dropWindow() {
+		if (winTex != 0L) {
+			send(winTex, "release");
+			winTex = 0L;
+		}
+	}
+
+	/** Draws the copy windowCopy left out; leaves the window's pass open. */
+	private static void flushWindow() {
+		if (winTex == 0L) {
+			return;
+		}
+		long t = winTex;
+		int draw = drawFb;
+		winTex = 0L;
+		drawFb = 0;
+		if (beginPass(false, false)) {
+			if (winPipe == 0L) {
+				winPipe = copyPipeline(14L, DEPTH32F, false); // the game leaves the window's alpha alone
+			}
+			long e = renc;
+			objc_msgSend(e, S_RENDER_PIPELINE, winPipe);
+			objc_msgSend(e, S_FTEX, t, 0L);
+			objc_msgSend(e, S_DRAW, 3L, 0L, 3L);
+			curTex[0] = -1L;
+		}
+		drawFb = draw;
+		send(t, "release");
+	}
+
+	/** What the window shows: the texture to blend or present. */
+	private static long picture() {
+		return winTex != 0L ? winTex : defColor;
 	}
 
 	// ---------------------------------------------------------------- vertex arrays and draws
@@ -1911,6 +3112,7 @@ public final class MGL {
 		java.util.Arrays.fill(arrSize, 4);
 		java.util.Arrays.fill(arrType, 0x1406);
 	}
+
 
 	// The draw being issued.
 	private static final long[] dBuf = new long[SLOTS], dOff = new long[SLOTS];
@@ -1957,6 +3159,62 @@ public final class MGL {
 		arrStride[attr] = stride != 0 ? stride : size * typeBytes(type);
 		arrAddr[attr] = addr;
 		arrVbo[attr] = vbo;
+		if (attr < 5) {
+			arrFmt[attr] = metalFormat(attr, size, type);
+			arrBytes[attr] = size * typeBytes(type);
+		}
+	}
+
+	private static final int[] arrFmt = new int[5], arrBytes = new int[5];
+
+	/** Fixed function draws with at most this many vertex bytes are copied into the frame's memory (see drawArraysImpl). */
+	static int copyMax = Integer.getInteger("graft.copyMax", 4096);
+
+	/**
+	 * lunar-cpu: a small draw from one interleaved vertex buffer (a model part, a cached line of text) as if it came from
+	 * the Tessellator: copying a few hundred bytes costs less than binding the buffer once per attribute, needs no new
+	 * binding when the draw before had the same layout, and lets draws with the same state become one. The vertices are read
+	 * now, which is when GL reads them. False = not that kind of draw.
+	 */
+	private static boolean streamArrays(int mode, int first, int count) {
+		int stride = arrStride[POS], vbo = arrVbo[POS];
+		long len = (long)count * stride, lo = Long.MAX_VALUE, hi = Long.MIN_VALUE;
+		if (!arrOn[POS] || len > copyMax || stride <= 0) {
+			return false;
+		}
+		for (int i = 5; i < SLOTS; i++) {
+			if (arrOn[i]) {
+				return false;
+			}
+		}
+		for (int i = 0; i < 5; i++) {
+			if (arrOn[i]) {
+				if (arrStride[i] != stride || arrVbo[i] != vbo || arrFmt[i] == 0) {
+					return false;
+				}
+				lo = Math.min(lo, arrAddr[i]);
+				hi = Math.max(hi, arrAddr[i] + arrBytes[i]);
+			}
+		}
+		if (hi - lo > stride) {
+			return false;
+		}
+		long src = lo + (long)first * stride, bytes = len - stride + (hi - lo);
+		if (vbo != 0) {
+			Vbo v = vbos.get(vbo);
+			if (v == null || v.buf == 0L || src < 0L || src + bytes > v.size) {
+				return false;
+			}
+			src += v.cpu;
+		}
+		for (int i = 0; i < 5; i++) {
+			dFmt[i] = arrOn[i] ? arrFmt[i] : 0;
+			dStride[i] = stride;
+			dOff[i] = arrAddr[i] - lo;
+		}
+		clearGeneric();
+		stream(mode, count, stride, src, bytes);
+		return true;
 	}
 
 	/** Resolves enabled arrays for vertices [first, first+count) into dBuf/dOff (client memory copied, VBOs bound). */
@@ -2078,6 +3336,7 @@ public final class MGL {
 				dOff[i] = off[i];
 				dBuf[i] = list.buf;
 			}
+			dGeneric = true;
 			draw(mode, count);
 		}
 	}
@@ -2090,36 +3349,278 @@ public final class MGL {
 	}
 
 	// ---------------------------------------------------------------- native submit + batching
-	// Tessellator draws and immediate-mode quads with the same layout and no state change in between are merged into one
-	// Metal draw (a GUI screen or a line of text becomes a handful of draws). Anything that changes state flushes first.
+	// lunar-cpu: Tessellator draws, immediate-mode quads and small vertex buffer draws are written straight into the frame's
+	// memory. The state of a quad draw goes to the encoder at once, only the Metal draw call waits: when the next quads have
+	// the same layout and prepare() finds nothing to change on the encoder, they are appended and one call draws both (same
+	// state, same order). Whatever changes something on the encoder (chg()) or ends it issues the waiting call first.
+	// So it no longer matters what is set and set back in between; before, any GL call ended a batch.
 
-	private static ByteBuffer batch = ByteBuffer.allocateDirect(1 << 20).order(ByteOrder.nativeOrder());
-	private static int batchCount, batchStride;
-	private static final int[] batchFmt = new int[5], batchOff = new int[5];
+	private static int pendCount;
+	private static long pendBase, pendEnd;
+	private static Ring pendRing;
+	private static final int[] pendFmt = new int[5], pendOff = new int[5];
+	private static int pendStride;
+	private static float pendHand;
+	private static boolean dGeneric = true; // dFmt may name generic attributes
 
 	private static void clearGeneric() {
-		for (int i = 5; i < SLOTS; i++) {
-			dFmt[i] = 0;
+		if (dGeneric) {
+			for (int i = 5; i < SLOTS; i++) {
+				dFmt[i] = 0;
+			}
+			dGeneric = false;
 		}
 	}
 
+	/** Issues the waiting draw. */
 	static void flushBatch() {
-		if (batchCount == 0) {
+		if (pendCount != 0) {
+			int n = pendCount;
+			pendCount = 0;
+			if (partCount != 0) {
+				bindParts();
+			}
+			emit(7, n, pendBase);
+		}
+	}
+
+	/** Called before anything is changed on the encoder. */
+	private static void chg() {
+		if (pendCount != 0) {
+			flushBatch();
+		}
+	}
+
+	/** Room for vertices: like alloc, but a whole number of vertices after the buffer bound now, so that no new binding is needed. */
+	private static Ring vertexRoom(long len, int stride) {
+		ArrayList<Ring> rs = rings[frame];
+		if (ringIdx < rs.size()) {
+			Ring r = rs.get(ringIdx);
+			long o = (r.used + 15) & ~15L;
+			if (r.buf == curBuf[1 + POS] && (stride & 3) == 0) {
+				long d = (o + dOff[POS] - curOff[1 + POS]) % stride;
+				o += d > 0 ? stride - d : 0;
+			}
+			if (o + len <= r.size) {
+				r.used = o + len;
+				rBuf = r.buf;
+				rOff = o;
+				rView = r.view;
+				rAddr = r.addr;
+				return r;
+			}
+		}
+		alloc(len);
+		return rings[frame].get(ringIdx);
+	}
+
+	/** True if vertices in the layout of dFmt/dStride/dOff (offsets in the vertex) can follow the waiting draw's directly. */
+	private static boolean follows(int stride, long len) {
+		if (pendStride != stride || pendRing.used != pendEnd || pendEnd + len > pendRing.size) {
+			return false;
+		}
+		for (int i = 0; i < 5; i++) {
+			if (dFmt[i] != pendFmt[i] || dFmt[i] != 0 && dOff[i] != pendOff[i]) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** A native call for a few hundred bytes costs more than the copying. */
+	private static void copy(long to, long from, long bytes) {
+		if (UNSAFE != null && bytes <= 4096L) {
+			UNSAFE.copyMemory(from, to, bytes);
+		} else {
+			Objc.memcpy(to, from, bytes);
+		}
+	}
+
+	private static void append(int count, long len, long src, long bytes) {
+		copy(pendRing.addr + pendEnd, src, bytes);
+		pendEnd += len;
+		pendRing.used = pendEnd;
+		pendCount += count;
+		if (TR != null) TR.println("    DRAW n=" + count + " joins the draw before"); // lunar-trace
+	}
+
+	private static final sun.misc.Unsafe UNSAFE = unsafe();
+	private static final long INTS = UNSAFE != null ? UNSAFE.arrayBaseOffset(int[].class) : 0L;
+
+	private static sun.misc.Unsafe unsafe() {
+		try {
+			java.lang.reflect.Field u = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+			u.setAccessible(true);
+			return (sun.misc.Unsafe)u.get(null);
+		} catch (Exception e) {
+			return null; // everything works without it, with more native calls
+		}
+	}
+
+	// lunar-cpu: chests, signs and players are drawn part by part, 24 vertices each, with a matrix of their own (and at most
+	// another color or light): ~700 draws a frame, each with its own uniforms. So quads are drawn with vpart (fixed.metal):
+	// vmain, but the matrices and the current color, texture coordinates and normal come from a block in the frame's memory,
+	// per part, and draws that differ in nothing else are one Metal draw. A block is QUADS shorts (the part of each quad),
+	// then the parts. The pipelines with vpart are built in the background; until one is there, and with
+	// -Dgraft.joinParts=false, its draws go the old way.
+	private static final boolean JOIN_PARTS = UNSAFE != null && !"false".equals(System.getProperty("graft.joinParts"));
+	private static final int QUADS = 512, PART = 176; // most quads in a block; bytes of a part, see Part in fixed.metal
+	private static final int PART_BUFFER = 20; // vertex buffer index; the ones below belong to attributes and constants
+	private static final int PART_RING = 1 << 20;
+
+	/** Part blocks of one frame, in memory of their own: the vertices of a batch must stay in one piece. */
+	private static final class PartRing {
+		final ArrayList<Ring> bufs = new ArrayList<Ring>();
+		long used; // over all bufs, PART_RING bytes each
+	}
+
+	private static final PartRing[] partRings = {new PartRing(), new PartRing(), new PartRing(), new PartRing()};
+	private static int partQuads, partCount; // quads of the draw being prepared if it may use vpart; parts in the waiting draw
+	private static boolean partDraw; // prepare() found the pipeline with vpart
+	private static long partBuf, partOff, partBlock, partAddr, partLimit;
+	private static final int[] partI = new int[PART / 4]; // the last part, in bits
+	private static final float[] partPr = new float[16]; // the projection its matrix was made with
+
+	/** True if the last part has the current matrices and the current values this layout reads; else they are put in partI. */
+	private static boolean samePart() {
+		float[] mv = mvStack[mvTop], pr = prStack[prTop];
+		int[] v = partI;
+		boolean diff = put(v, 16, mv, 16);
+		for (int i = 0; i < 16; i++) {
+			diff |= pr[i] != partPr[i];
+			partPr[i] = pr[i];
+		}
+		if (diff || partCount == 0) {
+			mul(tmp2, pr, mv);
+			put(v, 0, tmp2, 16);
+		}
+		boolean col = put(v, 32, color, 4), uv0 = put(v, 36, tc0, 2), uv1 = put(v, 38, tc1, 2), nrm = put(v, 40, normal, 3);
+		return !(diff || col && dFmt[COL] == 0 || uv0 && dFmt[TEX0] == 0 || uv1 && dFmt[TEX1] == 0 || nrm && dFmt[NRM] == 0);
+	}
+
+	/** Adds the draw being issued to the waiting one, as a part of its own if need be. False = it does not fit in there. */
+	private static boolean joinPart(int n) {
+		if (pendCount / 4 + n > QUADS || partAddr + PART > partLimit) {
+			return false;
+		}
+		if (!samePart()) {
+			addPart();
+		}
+		quadParts(pendCount / 4, n);
+		return true;
+	}
+
+	private static void startPart(int n) {
+		PartRing r = partRings[frame];
+		int at = (int)(r.used & PART_RING - 1);
+		if (at + QUADS * 2 + PART > PART_RING) {
+			r.used += PART_RING - at;
+			at = 0;
+		}
+		int i = (int)(r.used / PART_RING);
+		if (i == r.bufs.size()) {
+			r.bufs.add(new Ring(PART_RING));
+		}
+		Ring b = r.bufs.get(i);
+		partBuf = b.buf;
+		partOff = at;
+		partBlock = b.addr + at;
+		partAddr = partBlock + QUADS * 2;
+		partLimit = b.addr + PART_RING;
+		samePart();
+		addPart();
+		quadParts(0, n);
+	}
+
+	private static void addPart() {
+		UNSAFE.copyMemory(partI, INTS, null, partAddr, PART);
+		partAddr += PART;
+		partCount++;
+	}
+
+	private static void quadParts(int from, int n) {
+		short part = (short)(partCount - 1);
+		for (int i = from; i < from + n; i++) {
+			UNSAFE.putShort(partBlock + i * 2L, part);
+		}
+	}
+
+	private static void bindParts() {
+		partRings[frame].used += QUADS * 2 + (long)partCount * PART;
+		partCount = 0;
+		if (curBuf[PART_BUFFER] == partBuf) {
+			objc_msgSend(renc, S_VBUF_OFFSET, partOff, (long)PART_BUFFER);
+		} else {
+			objc_msgSend(renc, S_VBUF, partBuf, partOff, (long)PART_BUFFER);
+			curBuf[PART_BUFFER] = partBuf;
+		}
+	}
+
+	/** The pipeline of the last prepare() with vpart, or 0 while it is being built. */
+	private static long partPipeline() {
+		int h = (int)(lastPipe * 0x9E3779B97F4A7C15L >>> 58);
+		if (partKey[h] == lastPipe && (partVal[h] != 0L || partGen[h] == specBuilt)) {
+			return partVal[h];
+		}
+		partGen[h] = specBuilt; // before the lookup, as in pipeline()
+		partKey[h] = lastPipe;
+		return partVal[h] = specialised(partPipelines, lastGeneral, lastVar, FIXED, lastBlend);
+	}
+
+	private static final long[] partKey = new long[64], partVal = new long[64];
+	private static final int[] partGen = new int[64];
+	private static final java.util.concurrent.ConcurrentHashMap<Long, Long> partPipelines = new java.util.concurrent.ConcurrentHashMap<Long, Long>();
+	private static final long S_VBUF_OFFSET = sel("setVertexBufferOffset:atIndex:");
+	/** Draws interleaved vertices (dFmt, dStride, dOff = offset in the vertex) from native memory; bytes = up to the last one's last attribute. */
+	private static void stream(int mode, int count, int stride, long src, long bytes) {
+		boolean quads = mode == 7 && (count & 3) == 0, program = Programs.current != null;
+		long len = (long)count * stride;
+		if (program) { // its uniforms are sent for every draw: joined only if no state was touched at all, as before
+			if (pendCount != 0 && quads && dirty == 0 && prepProg == Programs.current && encFb == drawFb && pendHand == handDepth && follows(stride, len)) {
+				append(count, len, src, bytes);
+				return;
+			}
+			flushBatch();
+		}
+		partQuads = JOIN_PARTS && quads && !program && count <= QUADS * 4 ? count / 4 : 0;
+		boolean ready = prepareDraw(program);
+		partQuads = 0;
+		if (!ready) {
 			return;
 		}
-		int n = batchCount;
-		batchCount = 0;
-		batch.flip();
-		copyIn(address(batch), batch.remaining());
-		batch.clear();
-		for (int i = 0; i < 5; i++) {
-			dFmt[i] = batchFmt[i];
-			dStride[i] = batchStride;
-			dBuf[i] = rBuf;
-			dOff[i] = rOff + batchOff[i];
+		if (pendCount != 0) {
+			if (quads && follows(stride, len) && (!partDraw || joinPart(count / 4))) {
+				append(count, len, src, bytes);
+				return;
+			}
+			flushBatch();
 		}
-		clearGeneric();
-		draw(7, n);
+		if (partDraw) {
+			startPart(count / 4);
+		}
+		Ring r = vertexRoom(len, stride);
+		copy(rAddr + rOff, src, bytes);
+		long end = rOff + len;
+		for (int i = 0; i < 5; i++) {
+			if (dFmt[i] != 0) {
+				pendOff[i] = (int)dOff[i];
+				dBuf[i] = rBuf;
+				dOff[i] += rOff;
+			}
+			pendFmt[i] = dFmt[i];
+		}
+		long base = bindVertices(program);
+		if (TR != null) trDraw(mode, count); // lunar-trace
+		if (quads) {
+			pendCount = count;
+			pendBase = base;
+			pendRing = r;
+			pendEnd = end;
+			pendStride = stride;
+			pendHand = handDepth;
+		} else {
+			emit(mode, count, base);
+		}
 	}
 
 	/** Draws interleaved vertices at addr (fmt 0 = attribute absent, uses the current value). */
@@ -2151,37 +3652,16 @@ public final class MGL {
 			addListDraw(mode, count);
 			return;
 		}
-		if (mode == 7 && (count & 3) == 0) {
-			if (batchCount > 0 && (batchStride != stride || !java.util.Arrays.equals(batchFmt, fmt) || !java.util.Arrays.equals(batchOff, off))) {
-				flushBatch();
-			}
-			if (batch.remaining() < len) {
-				ByteBuffer n = ByteBuffer.allocateDirect((int)Math.max(batch.capacity() * 2L, batch.position() + len)).order(ByteOrder.nativeOrder());
-				batch.flip();
-				n.put(batch);
-				batch = n;
-			}
-			// lunar-compat: NOT a feature change. The v1.1.1 tag source has "address(batch) + batch.position()" here, but the
-			// released graft-1.8.9-1.1.1.jar was built from "address(batch)" (address() already adds the position; the tag
-			// line would write past the batch). This line follows the released binary so the rebuilt class behaves like it.
-			Objc.memcpy(address(batch), addr, len);
-			batch.position(batch.position() + (int)len);
-			System.arraycopy(fmt, 0, batchFmt, 0, 5);
-			System.arraycopy(off, 0, batchOff, 0, 5);
-			batchStride = stride;
-			batchCount += count;
-			return;
+		if (count == 4 && mode == 7 && drawFb == 0 && WINDOW_DIRECT && windowCopy(stride, fmt, off, addr)) {
+			return; // lunar-window
 		}
-		flushBatch();
-		copyIn(addr, len);
 		for (int i = 0; i < 5; i++) {
 			dFmt[i] = fmt[i];
 			dStride[i] = stride;
-			dBuf[i] = rBuf;
-			dOff[i] = rOff + off[i];
+			dOff[i] = off[i];
 		}
 		clearGeneric();
-		draw(mode, count);
+		stream(mode, count, stride, addr, len);
 	}
 
 	private static void drawArraysImpl(int mode, int first, int count) {
@@ -2189,28 +3669,45 @@ public final class MGL {
 			return;
 		}
 		if (rec != null) {
+			dGeneric = true;
 			if (gatherArrays(first, count, rec)) {
 				addListDraw(mode, count);
 			}
 			return;
 		}
+		if (Programs.current == null && streamArrays(mode, first, count)) {
+			return;
+		}
 		flushBatch();
+		dGeneric = true;
 		if (gatherArrays(first, count, null)) {
 			draw(mode, count);
 		}
 	}
 
 	// Pipeline/state caches.
-	private static final HashMap<Integer, Long> depthStates = new HashMap<Integer, Long>();
+	private static final long[] depthStates = new long[32];
 	private static long curPipe, curDepthState;
 	private static final long[] curTex = new long[2], curSamp = new long[2], curBuf = new long[32], curOff = new long[32];
 	private static int curCull, curVx, curVy, curVw, curVh, curSx, curSy, curSw, curSh;
 	private static float curBiasU, curBiasF;
 	private static long quadIdx, fanIdx;
 	private static int quadCap, fanCap;
-	private static final ByteBuffer vuB = ByteBuffer.allocateDirect(352).order(ByteOrder.nativeOrder()), fuB = ByteBuffer.allocateDirect(112).order(ByteOrder.nativeOrder()),
-		cstB = ByteBuffer.allocateDirect(80).order(ByteOrder.nativeOrder());
+	private static final IntBuffer vuB = ByteBuffer.allocateDirect(352).order(ByteOrder.nativeOrder()).asIntBuffer(), fuB = ByteBuffer.allocateDirect(112).order(ByteOrder.nativeOrder()).asIntBuffer();
+	private static final ByteBuffer cstB = ByteBuffer.allocateDirect(80).order(ByteOrder.nativeOrder());
 	private static final long vu = Objc.address(vuB), fu = Objc.address(fuB), cst = Objc.address(cstB);
+	// lunar-cpu: the bits of the vertex and fragment uniforms and of the attribute constants the encoder has (valid if *Sent)
+	private static final int[] vuI = new int[88], fuI = new int[28], cstI = new int[20];
+	private static final float[] sentPr = new float[16];
+	private static boolean vuSent, fuSent, cstSent;
+	private static Programs.Program prepProg;
+	private static int curBlend;
+
+	/** Nothing the encoder was given counts any more (a new encoder, or the other of fixed function and program). */
+	private static void resync() {
+		dirty = D_ALL;
+		vuSent = fuSent = cstSent = false;
+	}
 
 	private static int blendFactor(int gl) {
 		switch (gl) {
@@ -2250,13 +3747,61 @@ public final class MGL {
 
 	// Draw kinds for pipeline(): fixed-function arrays, native terrain (28- or 56-byte chunk vertices).
 	private static final int FIXED = 0, TERRAIN = 1;
-	private static final HashMap<String, Long> fixedPipelines = new HashMap<String, Long>();
+	private static final HashMap<Long, Long> fixedPipelines = new HashMap<Long, Long>();
+	// lunar-cpu: fixed function pipelines by number: blend 20 bits, color mask 4, kind 1, layout (or terrain stride) 12, pass
+	// formats 12. Layouts and pass formats are numbered as they appear; the last few keys are found without the map.
+	private static final ArrayList<int[]> keyLayouts = new ArrayList<int[]>(), keyPasses = new ArrayList<int[]>();
+	private static final int[] keyLayout = new int[10], keyPass = new int[9];
+	private static final long[] recentKey = new long[256], recentPipe = new long[256];
+	private static int keyPassGen = -1, keyPassId;
+
+	private static int number(ArrayList<int[]> known, int[] v) {
+		for (int i = 0, n = known.size(); i < n; i++) {
+			if (java.util.Arrays.equals(known.get(i), v)) {
+				return i;
+			}
+		}
+		known.add(v.clone());
+		return known.size() - 1;
+	}
+
+	private static long fixedPipeline(int kind, int blend) {
+		if (keyPassGen != encGen) {
+			for (int k = 0; k < 8; k++) {
+				keyPass[k] = k < encColors ? encFormats[k] + 1 : 0;
+			}
+			keyPass[8] = encDepth ? 1 : 0;
+			keyPassId = number(keyPasses, keyPass);
+			keyPassGen = encGen;
+		}
+		int layout = terrainStride;
+		if (kind != TERRAIN) {
+			for (int i = 0; i < 5; i++) {
+				keyLayout[i] = dFmt[i];
+				keyLayout[5 + i] = dFmt[i] != 0 ? dStride[i] : 0;
+			}
+			layout = number(keyLayouts, keyLayout);
+		}
+		long k = 1L << 62 | blend | (long)st.colorMask << 20 | (long)kind << 24 | (long)layout << 25 | (long)keyPassId << 45;
+		int h = (int)(k * 0x9E3779B97F4A7C15L >>> 56);
+		if (recentKey[h] == k) {
+			return recentPipe[h];
+		}
+		Long p = fixedPipelines.get(k);
+		if (p == null) {
+			fixedPipelines.put(k, p = buildPipeline(blend, st.colorMask, kind, false, kind == TERRAIN ? tvfn : vfn, ffn, null, encFormats, encColors, encDepth, dFmt, dStride, terrainStride));
+		}
+		recentKey[h] = k;
+		recentPipe[h] = p;
+		return p;
+	}
+
 	private static final StringBuilder key = new StringBuilder();
 	private static int terrainStride = 28;
 
 	private static int lastKind = -1, lastBlend, lastMask, lastTerrainStride, encGen, lastEncGen = -1;
 	private static Programs.Program lastProg;
-	private static long lastPipe;
+	private static long lastPipe, lastGeneral;
 
 	/** A relinked program keeps its identity, so the one-entry cache must not hand back its old pipeline. */
 	static void forgetPipeline() {
@@ -2267,19 +3812,34 @@ public final class MGL {
 	/** The pipeline state for the next draw; consecutive draws with the same state skip the key lookup (no allocation). */
 	private static long pipeline(int kind) {
 		Programs.Program prog = Programs.current;
-		int blend = prog != null && prog.blend >= 0 ? prog.blend
-			: st.blend ? 1 | blendFactor(st.srcRgb) << 1 | blendFactor(st.dstRgb) << 5 | blendFactor(st.srcA) << 9 | blendFactor(st.dstA) << 13 | blendOp(st.blendEq) << 17 : 0;
-		int slots = prog != null ? SLOTS : 5;
-		if (lastPipe != 0L && kind == lastKind && prog == lastProg && blend == lastBlend && st.colorMask == lastMask && encGen == lastEncGen
+		if ((dirty & D_PIPE) != 0) {
+			dirty &= ~D_PIPE;
+			curBlend = st.blend ? 1 | blendFactor(st.srcRgb) << 1 | blendFactor(st.dstRgb) << 5 | blendFactor(st.srcA) << 9 | blendFactor(st.dstA) << 13 | blendOp(st.blendEq) << 17 : 0;
+		}
+		int blend = prog != null && prog.blend >= 0 ? prog.blend : curBlend;
+		int slots = prog != null ? SLOTS : 5, var = prog == null && blend == 0 && SPECIALISE ? variant(kind) : 0; // lunar-gpu
+		if (lastPipe != 0L && var == lastVar && (var == 0 || lastSpecBuilt == specBuilt) && kind == lastKind && prog == lastProg && blend == lastBlend && st.colorMask == lastMask && encGen == lastEncGen
 			&& (kind == TERRAIN ? terrainStride == lastTerrainStride : sameLayout(slots))) {
 			return lastPipe;
 		}
-		String k = pipelineKey(key, kind, blend, st.colorMask, encDepth, encFormats, encColors, slots, dFmt, dStride, terrainStride);
-		HashMap<String, Long> cache = prog != null ? prog.pipelines : fixedPipelines;
-		Long p = cache.get(k);
-		if (p == null) {
-			cache.put(k, p = buildPipeline(blend, st.colorMask, kind, prog != null, prog != null ? prog.vertexFn : kind == TERRAIN ? tvfn : vfn,
-				prog != null ? prog.fragmentFn : ffn, prog != null ? prog.attachBlend : null, encFormats, encColors, encDepth, dFmt, dStride, terrainStride));
+		long p;
+		if (prog == null) {
+			p = fixedPipeline(kind, blend);
+		} else {
+			String k = pipelineKey(key, kind, blend, st.colorMask, encDepth, encFormats, encColors, slots, dFmt, dStride, terrainStride);
+			Long found = prog.pipelines.get(k);
+			if (found == null) {
+				prog.pipelines.put(k, found = buildPipeline(blend, st.colorMask, kind, true, prog.vertexFn, prog.fragmentFn, prog.attachBlend, encFormats, encColors,
+					encDepth, dFmt, dStride, terrainStride));
+			}
+			p = found;
+		}
+		lastVar = var;
+		lastGeneral = p;
+		if (var != 0) {
+			lastSpecBuilt = specBuilt; // read before the lookup: a build that finishes in between is found on the next draw
+			long sp = p != 0L ? specialised(specPipelines, p, var, kind, blend) : 0L;
+			p = sp != 0L ? sp : p;
 		}
 		lastKind = kind;
 		lastProg = prog;
@@ -2291,6 +3851,122 @@ public final class MGL {
 		System.arraycopy(dStride, 0, lastStride, 0, SLOTS);
 		lastPipe = p;
 		return p;
+	}
+
+	// lunar-gpu: fmain decides texture units, texenv, alpha function and fog by uniform branches for every fragment. fspec is
+	// the same code with those fixed per pipeline. A state seen for the first time draws with the general pipeline and its
+	// own one is built on a thread of its own, so no draw waits for the compiler; both give the same pixels to the bit.
+	// Only without blending: the compiler joins the blend equation with the shader's last steps, which rounds differently.
+	private static final boolean SPECIALISE = !"false".equals(System.getProperty("graft.specialise"));
+	private static final java.util.concurrent.ConcurrentHashMap<Long, Long> specPipelines = new java.util.concurrent.ConcurrentHashMap<Long, Long>(); // by general pipeline and variant
+	private static final java.util.concurrent.LinkedBlockingQueue<Runnable> specQueue = new java.util.concurrent.LinkedBlockingQueue<Runnable>();
+	private static final HashMap<Integer, Long> specFunctions = new HashMap<Integer, Long>(); // specThread only
+	private static volatile int specBuilt;
+	private static volatile Thread specThread;
+	private static int lastVar, lastSpecBuilt;
+
+	private static int envCode(int u) {
+		switch (st.env[u]) { // as texenv in fixed.metal
+			case 0x1E01: return 0;
+			case 0x2101: return 1;
+			case 0x8570: return st.comb[u] == 0x8575 ? 2 : 3;
+			default: return 3;
+		}
+	}
+
+	private static final boolean HSR = !"false".equals(System.getProperty("graft.hiddenTerrain"));
+
+	/** FKEY of fspec (fixed.metal) for the current state, with bit 16 set; 0 = draw with the general pipeline. */
+	private static int variant(int kind) {
+		// Unit 2 and GL_ADD are rare, and there the compiler joins steps that fmain rounds one by one: not the same bits.
+		if (texOn(2) != null || st.env[0] == 0x0104 || st.env[1] == 0x0104) {
+			return 0;
+		}
+		int v = 1 << 16;
+		if (texOn(0) != null) {
+			v |= 1 | envCode(0) << 2;
+		}
+		if (texOn(1) != null) {
+			v |= 2 | envCode(1) << 4;
+		}
+		int af = st.alphaTest ? st.alphaFunc - 0x200 : 7;
+		v |= (af >= 0 && af < 7 ? af : 7) << 6;
+		if (HSR && kind == TERRAIN && !st.alphaTest && !st.blend) {
+			v |= 1 << 11; // lunar-hidden: no discard at all, so the GPU can leave out what is hidden before shading it
+		}
+		int fm = st.fog ? st.fogMode : 0;
+		return v | (fm == 0 ? 0 : fm == 0x2601 ? 1 : fm == 0x0800 ? 2 : 3) << 9;
+	}
+
+	/**
+	 * The pipeline for this state with fspec, or 0 while it is being built (or if it cannot be). In partPipelines: with vpart,
+	 * and with fmain if var is 0.
+	 */
+	private static long specialised(final java.util.concurrent.ConcurrentHashMap<Long, Long> pipes, long general, final int var, final int kind, final int blend) {
+		final Long k = general << 17 | var; // user-space pointers have 47 bits, var has 17
+		Long p = pipes.get(k);
+		if (p != null) {
+			return p;
+		}
+		pipes.put(k, 0L);
+		final int mask = st.colorMask, colors = encColors, stride = terrainStride;
+		final boolean depth = encDepth;
+		final int[] formats = encFormats.clone(), fmt = dFmt.clone(), strides = dStride.clone();
+		specQueue.add(new Runnable() {
+			public void run() {
+				boolean part = pipes == partPipelines;
+				long vert = kind == TERRAIN ? tvfn : part ? specFunction("vpart", 1, (fmt[COL] != 0 ? 1 : 0) | (fmt[TEX0] != 0 ? 2 : 0) | (fmt[TEX1] != 0 ? 4 : 0) | (fmt[NRM] != 0 ? 8 : 0)) : vfn;
+				long fn = var == 0 ? ffn : specFunction("fspec", 0, var & 0xFFFF);
+				long built = fn == 0L || vert == 0L ? 0L : buildPipeline(blend, mask, kind, false, vert, fn, null, formats, colors, depth, fmt, strides, stride);
+				if (built != 0L) {
+					pipes.put(k, built);
+					specBuilt++; // only this thread writes it
+				}
+			}
+		});
+		if (specThread == null) {
+			Thread t = new Thread("Graft pipelines") {
+				public void run() {
+					while (true) {
+						try {
+							Runnable r = specQueue.take();
+							long pool = Objc.objc_autoreleasePoolPush();
+							try {
+								r.run();
+							} finally {
+								Objc.objc_autoreleasePoolPop(pool);
+							}
+						} catch (Throwable e) {
+							LOG.warn("Graft: specialised pipeline not built", e); // the general one stays in use
+						}
+					}
+				}
+			};
+			t.setDaemon(true);
+			t.setPriority(Thread.MIN_PRIORITY);
+			specThread = t;
+			t.start();
+		}
+		return 0L;
+	}
+
+	/** A function of fixed.metal with its function constant set (specThread only); 0 if it cannot be built. */
+	private static long specFunction(String name, int index, int value) {
+		int k = index << 16 | value;
+		Long fn = specFunctions.get(k);
+		if (fn == null) {
+			long values = send(send(cls("MTLFunctionConstantValues"), "alloc"), "init");
+			ByteBuffer v = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder()), err = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
+			v.putInt(0, value);
+			objc_msgSend(values, sel("setConstantValue:type:atIndex:"), Objc.address(v), 29L, (long)index); // MTLDataTypeInt
+			fn = objc_msgSend(fixedLib, sel("newFunctionWithName:constantValues:error:"), nsString(name), values, Objc.address(err));
+			send(values, "release");
+			specFunctions.put(k, fn);
+			if (fn == 0L) {
+				LOG.warn("Graft: no specialised shader {} {}: {}", name, Integer.toHexString(value), string(send(err.getLong(0), "localizedDescription")));
+			}
+		}
+		return fn;
 	}
 
 	private static boolean sameLayout(int slots) {
@@ -2455,13 +4131,17 @@ public final class MGL {
 	}
 
 	private static long depthState() {
-		int key = st.depthTest ? 1 | (st.depthFunc & 7) << 1 | (st.depthMask ? 16 : 0) : 0;
-		Long d = depthStates.get(key);
-		if (d == null) {
+		return depthState(st.depthTest ? 1 | (st.depthFunc & 7) << 1 | (st.depthMask ? 16 : 0) : 0);
+	}
+
+	/** key: 0 = no depth test, else 1 | compare function << 1 | 16 for depth writes. */
+	private static long depthState(int key) {
+		long d = depthStates[key];
+		if (d == 0L) {
 			long desc = send(send(cls("MTLDepthStencilDescriptor"), "alloc"), "init");
-			send(desc, "setDepthCompareFunction:", st.depthTest ? st.depthFunc & 7 : 7L);
-			send(desc, "setDepthWriteEnabled:", st.depthTest && st.depthMask ? 1L : 0L);
-			depthStates.put(key, d = send(device, "newDepthStencilStateWithDescriptor:", desc));
+			send(desc, "setDepthCompareFunction:", key != 0 ? key >> 1 & 7 : 7L);
+			send(desc, "setDepthWriteEnabled:", (key & 16) != 0 ? 1L : 0L);
+			depthStates[key] = d = send(device, "newDepthStencilStateWithDescriptor:", desc);
 			send(desc, "release");
 		}
 		return d;
@@ -2501,53 +4181,51 @@ public final class MGL {
 		return quads ? quadIdx : fanIdx;
 	}
 
-	private static void putMat(ByteBuffer b, int at, float[] m) {
-		for (int i = 0; i < 16; i++) {
-			b.putFloat(at + i * 4, m[i]);
+	/** Writes floats into a bit image of a uniform block; true if any bit is new. */
+	private static boolean put(int[] to, int at, float[] v, int n) {
+		int diff = 0;
+		for (int i = 0; i < n; i++) {
+			int b = Float.floatToRawIntBits(v[i]);
+			diff |= to[at + i] ^ b;
+			to[at + i] = b;
 		}
+		return diff != 0;
 	}
 
-	private static void put4(ByteBuffer b, int at, float[] v, float scale) {
-		for (int i = 0; i < 4; i++) {
-			b.putFloat(at + i * 4, i < v.length ? v[i] * scale : 0);
-		}
+	private static boolean put(int[] to, int at, int bits) {
+		boolean diff = to[at] != bits;
+		to[at] = bits;
+		return diff;
 	}
 
-	private static boolean texOn(int u) {
+	private static boolean put(int[] to, int at, float v) {
+		return put(to, at, Float.floatToRawIntBits(v));
+	}
+
+	/** The enabled texture with storage on a fixed-function unit, or null. */
+	private static Tex texOn(int u) {
 		Tex t = st.tex2d[u] ? textures.get(bound[u]) : null;
-		return t != null && t.mtl != 0L;
+		return t != null && t.mtl != 0L ? t : null;
 	}
 
-	/** Pass, pipeline, fixed-function state, uniforms and textures for the next draw. */
-	private static boolean prepare(int kind) {
-		if (encFb != drawFb || renc == 0L) {
-			if (!beginPass(false, false)) {
-				return false;
-			}
-		}
-		long e = renc;
-		long p = pipeline(kind);
-		if (p == 0L) {
-			return false;
-		}
-		if (p != curPipe) {
-			objc_msgSend(e, S_RENDER_PIPELINE, p);
-			curPipe = p;
-		}
+	/** Depth state, culling, viewport, scissor, depth bias. False = the scissor rectangle is empty. */
+	private static boolean dynamicState(long e) {
 		long ds = depthState();
 		if (ds != curDepthState) {
+			chg();
 			objc_msgSend(e, S_DEPTH_STATE, ds);
 			curDepthState = ds;
 		}
-		// dynamic state
 		int cull = st.cull ? st.cullFace == 0x404 ? 1 : st.cullFace == 0x405 ? 2 : 0 : 0;
 		if (cull != curCull) {
+			chg();
 			objc_msgSend(e, S_CULL, cull);
 			curCull = cull;
 		}
 		float vs = encFb == SCALED_FB ? scaledFactor : 1f;
 		int pvx = Math.round(vx * vs), pvy = Math.round(vy * vs), pvw = Math.round(vw * vs), pvh = Math.round(vh * vs);
 		if (pvx != curVx || pvy != curVy || pvw != curVw || pvh != curVh) {
+			chg();
 			Objc.viewport(e, pvx, pvy, pvw, pvh);
 			curVx = pvx;
 			curVy = pvy;
@@ -2565,6 +4243,7 @@ public final class MGL {
 			}
 		}
 		if (x0 != curSx || y0 != curSy || x1 - x0 != curSw || y1 - y0 != curSh) {
+			chg();
 			Objc.scissor(e, x0, y0, x1 - x0, y1 - y0);
 			curSx = x0;
 			curSy = y0;
@@ -2573,63 +4252,182 @@ public final class MGL {
 		}
 		float bu = st.polyOffset ? st.polyUnits : 0, bf = st.polyOffset ? st.polyFactor : 0;
 		if (bu != curBiasU || bf != curBiasF) {
+			chg();
 			objc_msgSend(e, S_BIAS, bu, bf, 0f);
 			curBiasU = bu;
 			curBiasF = bf;
 		}
+		return true;
+	}
+
+	/**
+	 * Pass, pipeline, fixed-function state, uniforms and textures for the next draw. Only groups marked in dirty are looked at,
+	 * and only what differs from the encoder's state is sent (after chg()).
+	 */
+	private static boolean prepare(int kind) {
+		if (encFb != drawFb || renc == 0L) {
+			if (!beginPass(false, false)) {
+				return false;
+			}
+		}
+		if (prepProg != Programs.current) {
+			prepProg = Programs.current;
+			resync();
+		}
+		long e = renc;
+		long p = pipeline(kind);
+		if (p == 0L) {
+			return false;
+		}
+		partDraw = false;
+		if (partQuads != 0) {
+			long pp = partPipeline();
+			if (pp != 0L) {
+				p = pp;
+				partDraw = true;
+			}
+		}
+		if (p != curPipe) {
+			chg();
+			objc_msgSend(e, S_RENDER_PIPELINE, p);
+			curPipe = p;
+		}
+		if ((dirty & D_DYN) != 0) {
+			if (!dynamicState(e)) {
+				return false;
+			}
+			dirty &= ~D_DYN;
+		}
 		if (Programs.current != null) {
+			chg();
 			prepareProgram(e, Programs.current);
 			return true;
 		}
-		// vertex uniforms
-		float[] mv = mvStack[mvTop];
-		mul(tmp2, prStack[prTop], mv);
-		putMat(vuB, 0, tmp2);
-		putMat(vuB, 64, mv);
-		putMat(vuB, 128, texStack[0][texTop[0]]);
-		putMat(vuB, 192, texStack[1][texTop[1]]);
-		put4(vuB, 256, st.l0dir, 1);
-		put4(vuB, 272, st.l1dir, 1);
-		put4(vuB, 288, st.l0diff, st.light0 ? 1 : 0);
-		put4(vuB, 304, st.l1diff, st.light1 ? 1 : 0);
-		for (int i = 0; i < 4; i++) {
-			vuB.putFloat(320 + i * 4, st.modelAmb[i] + (st.light0 ? st.l0amb[i] : 0) + (st.light1 ? st.l1amb[i] : 0));
+		if ((dirty & (D_FS | D_TEX)) != 0) {
+			fragmentUniforms(e, dirty);
+			dirty &= ~(D_FS | D_TEX);
 		}
-		vuB.putInt(336, st.lighting ? 1 : 0);
-		objc_msgSend(e, S_VBYTES, vu, 352L, 0L);
-		// fragment uniforms
-		put4(fuB, 0, st.fogColor, 1);
-		fuB.putFloat(16, st.fogStart);
-		fuB.putFloat(20, st.fogEnd);
-		fuB.putFloat(24, st.fogDensity);
-		fuB.putInt(28, st.fog ? st.fogMode : 0);
-		boolean t0 = texOn(0), t1 = texOn(1);
-		fuB.putInt(32, t0 ? 1 : 0);
-		fuB.putInt(36, t1 ? 1 : 0);
-		fuB.putInt(96, texOn(2) ? 1 : 0);
-		fuB.putInt(40, st.alphaTest ? st.alphaFunc : 0);
-		fuB.putFloat(44, st.alphaRef);
-		fuB.putInt(48, st.env[0]);
-		fuB.putInt(52, st.env[1]);
-		fuB.putInt(56, st.comb[0]);
-		fuB.putInt(60, st.comb[1]);
-		put4(fuB, 64, st.envColor[0], 1);
-		put4(fuB, 80, st.envColor[1], 1);
-		objc_msgSend(e, S_FBYTES, fu, 112L, 0L);
+		if (partDraw) {
+			sharedUniforms(e);
+			return true;
+		}
+		if ((dirty & (D_XF | D_PT | D_VS)) != 0) {
+			vertexUniforms(e, dirty);
+			dirty &= ~(D_XF | D_PT | D_VS);
+		}
+		return true;
+	}
+
+	private static void vertexUniforms(long e, int d) {
+		boolean diff = !vuSent;
+		int[] v = vuI;
+		if ((d & (D_XF | D_PT)) != 0) {
+			float[] mv = mvStack[mvTop], pr = prStack[prTop];
+			boolean m = put(v, 16, mv, 16) | !vuSent;
+			for (int i = 0; i < 16; i++) {
+				m |= pr[i] != sentPr[i];
+				sentPr[i] = pr[i];
+			}
+			if (m) {
+				mul(tmp2, pr, mv);
+				put(v, 0, tmp2, 16);
+				diff = true;
+			}
+			if ((d & D_PT) != 0) {
+				diff |= put(v, 32, texStack[0][texTop[0]], 16);
+				diff |= put(v, 48, texStack[1][texTop[1]], 16);
+			}
+		}
+		if ((d & D_VS) != 0 && !lightsSent()) {
+			System.arraycopy(lightI, 0, v, 64, 22);
+			diff = true;
+		}
+		if (diff) {
+			chg();
+			((Buffer)vuB).clear();
+			vuB.put(v, 0, 88);
+			objc_msgSend(e, S_VBYTES, vu, 352L, 0L);
+			vuSent = true;
+		}
+	}
+
+	/** What vpart reads from the vertex uniforms: texture matrices, lighting, point size. The other values are per part. */
+	private static void sharedUniforms(long e) {
+		int d = dirty;
+		if ((d & (D_PT | D_VS)) == 0) {
+			return;
+		}
+		if ((d & D_PT) != 0 && !(same(vuI, 32, texStack[0][texTop[0]], 16) && same(vuI, 48, texStack[1][texTop[1]], 16)) || (d & D_VS) != 0 && !lightsSent()
+				|| !vuSent) {
+			vertexUniforms(e, d | D_XF);
+			dirty &= ~(D_XF | D_PT | D_VS);
+		} else {
+			dirty = d & ~(D_PT | D_VS) | D_XF; // the projection still has to be compared for a draw with vmain
+		}
+	}
+
+	private static final int[] lightI = new int[22];
+
+	/** Works out lighting and point size (ints 64-85 of the vertex uniforms) into lightI; true if the encoder has these. */
+	private static boolean lightsSent() {
+		int[] v = lightI;
+		put(v, 0, st.l0dir, 4);
+		put(v, 4, st.l1dir, 4);
+		for (int i = 0; i < 4; i++) {
+			put(v, 8 + i, st.l0diff[i] * (st.light0 ? 1f : 0f));
+			put(v, 12 + i, st.l1diff[i] * (st.light1 ? 1f : 0f));
+			put(v, 16 + i, st.modelAmb[i] + (st.light0 ? st.l0amb[i] : 0) + (st.light1 ? st.l1amb[i] : 0));
+		}
+		v[20] = st.lighting ? 1 : 0;
+		put(v, 21, st.pointSize);
+		int diff = 0;
+		for (int i = 0; i < 22; i++) {
+			diff |= v[i] ^ vuI[64 + i];
+		}
+		return diff == 0;
+	}
+
+	private static void fragmentUniforms(long e, int d) {
+		boolean diff = !fuSent;
+		int[] f = fuI;
+		Tex t0 = texOn(0), t1 = texOn(1);
+		diff |= put(f, 8, t0 != null ? 1 : 0) | put(f, 9, t1 != null ? 1 : 0) | put(f, 24, texOn(2) != null ? 1 : 0);
+		if ((d & D_FS) != 0) {
+			diff |= put(f, 0, st.fogColor, 4) | put(f, 4, st.fogStart) | put(f, 5, st.fogEnd) | put(f, 6, st.fogDensity) | put(f, 7, st.fog ? st.fogMode : 0);
+			diff |= put(f, 10, st.alphaTest ? st.alphaFunc : 0) | put(f, 11, st.alphaRef) | put(f, 12, st.env[0]) | put(f, 13, st.env[1])
+				| put(f, 14, st.comb[0]) | put(f, 15, st.comb[1]) | put(f, 16, st.envColor[0], 4) | put(f, 20, st.envColor[1], 4);
+		}
+		if (diff) {
+			chg();
+			((Buffer)fuB).clear();
+			fuB.put(f, 0, 28);
+			objc_msgSend(e, S_FBYTES, fu, 112L, 0L);
+			fuSent = true;
+		}
 		for (int u = 0; u < 2; u++) {
-			Tex t = (u == 0 ? t0 : t1) ? textures.get(bound[u]) : null;
+			Tex t = u == 0 ? t0 : t1;
 			long mtl = t != null ? t.mtl : white, samp = t != null ? sampler(t) : sampler(DEFAULT_TEX);
 			if (mtl != curTex[u]) {
+				chg();
 				objc_msgSend(e, S_FTEX, mtl, u);
 				curTex[u] = mtl;
+				if (t != null) { // lunar-park
+					t.readPass = passId;
+					if (heldOld) {
+						readsHeld(mtl);
+					}
+					if (parkEnc != 0L && mtl == parkColor) {
+						unpark(); // reads what the parked pass drew: that goes first after all
+					}
+				}
 			}
 			if (samp != curSamp[u]) {
+				chg();
 				objc_msgSend(e, S_FSAMP, samp, u);
 				curSamp[u] = samp;
 			}
 			curProgTex[u] = curProgSamp[u] = -1L;
 		}
-		return true;
 	}
 
 	private static final long S_VBUF_FRAG = sel("setFragmentBuffer:offset:atIndex:"), S_VTEX = sel("setVertexTexture:atIndex:"),
@@ -2660,6 +4458,11 @@ public final class MGL {
 			}
 			LOG.info("Graft: uniforms of program {}: {}", p.id, b);
 		}
+		progPass = passId; // lunar-park: what it samples is not tracked
+		if (heldOld) {
+			sendHeld();
+		}
+		unpark();
 		int size = p.block.capacity();
 		alloc(size);
 		ByteBuffer v = rView;
@@ -2813,17 +4616,58 @@ public final class MGL {
 			objc_msgSend(e, S_VBYTES, progConstAddr, SLOTS * 16L, 17L);
 		} else {
 			objc_msgSend(e, S_VBYTES, cst, 80L, 6L);
+			put(cstI, 4, color, 4);
+			put(cstI, 8, tc0, 2);
+			put(cstI, 12, tc1, 2);
+			put(cstI, 16, normal, 3);
+			cstSent = true;
+			dirty &= ~D_CONST;
 		}
 	}
 
-	private static void draw(int mode, int count) {
-		if (!prepare(FIXED)) {
-			return;
+	private static boolean same(int[] sent, int at, float[] v, int n) {
+		for (int i = 0; i < n; i++) {
+			if (sent[at + i] != Float.floatToRawIntBits(v[i])) {
+				return false;
+			}
 		}
-		if (TR != null) trDraw(mode, count); // lunar-trace
-		drawCalls++;
+		return true;
+	}
+
+	/** prepare() and the attribute constants, for a draw with the layout in dFmt/dStride. */
+	private static boolean prepareDraw(boolean program) {
+		if (!prepare(FIXED)) {
+			return false;
+		}
+		if (program) {
+			bindConstants(renc, true);
+			dirty = 0; // see stream(); without a waiting draw everything is looked at again anyway
+		} else if (partDraw && cstSent) {
+			return true; // (bound once in any case: absent attributes are in the vertex descriptor)
+		} else if ((dirty & D_CONST) != 0 && !(cstSent && (dFmt[COL] != 0 || same(cstI, 4, color, 4)) && (dFmt[TEX0] != 0 || same(cstI, 8, tc0, 2))
+				&& (dFmt[TEX1] != 0 || same(cstI, 12, tc1, 2)) && (dFmt[NRM] != 0 || same(cstI, 16, normal, 3)))) {
+			chg(); // only values this layout reads count; the mark stays until all are sent
+			bindConstants(renc, false);
+		}
+		return true;
+	}
+
+	/** Binds dBuf/dOff where they differ. Returns the first vertex: not 0 when the buffers bound now reach the data. */
+	private static long bindVertices(boolean program) {
 		long e = renc;
-		boolean program = Programs.current != null;
+		if (!program) { // (a program could read the vertex number)
+			int stride = dStride[POS];
+			long d = dOff[POS] - curOff[1 + POS];
+			if (dBuf[POS] == curBuf[1 + POS] && d >= 0L && d % stride == 0L) {
+				boolean ok = true;
+				for (int i = 1; i < 5; i++) {
+					ok &= dFmt[i] == 0 || dBuf[i] == curBuf[1 + i] && dStride[i] == stride && dOff[i] - curOff[1 + i] == d;
+				}
+				if (ok) {
+					return d / stride;
+				}
+			}
+		}
 		for (int i = 0; i < (program ? SLOTS : 5); i++) {
 			if (dFmt[i] != 0 && (dBuf[i] != curBuf[1 + i] || dOff[i] != curOff[1 + i])) {
 				objc_msgSend(e, S_VBUF, dBuf[i], dOff[i], 1L + i);
@@ -2831,22 +4675,46 @@ public final class MGL {
 				curOff[1 + i] = dOff[i];
 			}
 		}
-		bindConstants(e, program);
+		return 0L;
+	}
+
+	private static void draw(int mode, int count) {
+		flushBatch();
+		boolean program = Programs.current != null;
+		if (!prepareDraw(program)) {
+			return;
+		}
+		if (TR != null) trDraw(mode, count); // lunar-trace
+		emit(mode, count, bindVertices(program));
+	}
+
+	/** The Metal draw call for vertices [base, base+count) of the buffers bound. */
+	private static void emit(int mode, int count, long base) {
+		long e = renc;
+		drawCalls++;
 		switch (mode) {
 			case 7: // GL_QUADS
 				count &= ~3;
 				if (count > 0) {
-					objc_msgSend(e, S_DRAW_IDX, 3L, count / 4 * 6L, 1L, indexBuffer(true, count), 0L);
+					drawIndexed(e, count / 4 * 6L, indexBuffer(true, count), base);
 				}
 				break;
 			case 6: case 9: // GL_TRIANGLE_FAN, GL_POLYGON
 				if (count >= 3) {
-					objc_msgSend(e, S_DRAW_IDX, 3L, (count - 2) * 3L, 1L, indexBuffer(false, count), 0L);
+					drawIndexed(e, (count - 2) * 3L, indexBuffer(false, count), base);
 				}
 				break;
 			default:
 				long prim = mode == 0 ? 0 : mode == 1 ? 1 : mode == 2 || mode == 3 ? 2 : mode == 4 ? 3 : 4;
-				objc_msgSend(e, S_DRAW, prim, 0L, (long)count);
+				objc_msgSend(e, S_DRAW, prim, base, (long)count);
+		}
+	}
+
+	private static void drawIndexed(long e, long indices, long idx, long base) {
+		if (base == 0L) {
+			objc_msgSend(e, S_DRAW_IDX, 3L, indices, 1L, idx, 0L);
+		} else {
+			objc_msgSend(e, S_DRAW_IDX_INST, 3L, indices, 1L, idx, 0L, 1L, base, 0L);
 		}
 	}
 
@@ -2864,16 +4732,24 @@ public final class MGL {
 		alloc(n * 16L);
 		int max = 0;
 		for (int i = 0; i < n; i++) {
-			for (int k = 0; k < 4; k++) {
-				rView.putFloat((int)rOff + i * 16 + k * 4, offs[i * 4 + k]);
-			}
 			max = Math.max(max, counts[i]);
+		}
+		if (ChunkArena.MODE == ChunkArena.JAVA) { // else drawChunks copies them
+			for (int i = 0; i < n * 4; i++) {
+				rView.putFloat((int)rOff + i * 4, offs[i]);
+			}
 		}
 		objc_msgSend(e, S_VBUF, rBuf, rOff, program ? 29L : 2L);
 		if (program) {
 			bindConstants(e, true);
 		}
 		long idx = indexBuffer(true, max);
+		if (ChunkArena.MODE != ChunkArena.JAVA) { // lunar-terrain: the loop below in one native call
+			Objc.drawChunks(e, bufs, counts, offs, n, rAddr + rOff, ChunkArena.buffers, idx, stride, program);
+			drawCalls += n;
+			curBuf[1] = curBuf[2] = curBuf[29] = -1L;
+			return;
+		}
 		for (int i = 0; i < n; i++) {
 			objc_msgSend(e, S_VBUF, bufs[i], 0L, 1L);
 			objc_msgSend(e, S_DRAW_IDX_INST, 3L, counts[i] / 4 * 6L, 1L, idx, 0L, 1L, 0L, (long)i);
@@ -2882,7 +4758,14 @@ public final class MGL {
 		curBuf[1] = curBuf[2] = curBuf[29] = -1L;
 	}
 
+	/** Vertex memory of one chunk layer: an MTLBuffer, or a ChunkArena block (negative). */
 	static long newBuffer(ByteBuffer data, long len) {
+		if (ChunkArena.MODE == ChunkArena.ARENA) {
+			long block = ChunkArena.store(device, address(data), len);
+			if (block != 0L) {
+				return block;
+			}
+		}
 		return objc_msgSend(device, sel("newBufferWithBytes:length:options:"), address(data), len, 0L);
 	}
 
@@ -2898,6 +4781,12 @@ public final class MGL {
 	static long newBufferAnyThread(ByteBuffer data, long len) {
 		long pool = Objc.objc_autoreleasePoolPush();
 		try {
+			if (ChunkArena.MODE == ChunkArena.ARENA) {
+				long block = ChunkArena.store(device, address(data), len);
+				if (block != 0L) {
+					return block;
+				}
+			}
 			return objc_msgSend(device, S_NEW_BUFFER, address(data), len, 0L);
 		} finally {
 			Objc.objc_autoreleasePoolPop(pool);
@@ -2905,7 +4794,9 @@ public final class MGL {
 	}
 
 		static void releaseBuffer(long buf) {
-		if (buf != 0L) {
+		if (buf < 0L) {
+			ChunkArena.release(buf, frame);
+		} else if (buf != 0L) {
 			send(buf, "release"); // command buffers retain what they use
 		}
 	}
@@ -2942,8 +4833,29 @@ public final class MGL {
 		}
 	}
 
+	private static final float[] scratch4 = new float[4];
+
+	/** The four values of a glLight/glFog/... call: an array of their own only while a display list keeps them. */
+	private static float[] params4(FloatBuffer b) {
+		int p = b.position();
+		if (rec != null || b.limit() - p < 4) {
+			return floats(b, rec != null ? new float[4] : scratch4);
+		}
+		float[] v = scratch4;
+		v[0] = b.get(p);
+		v[1] = b.get(p + 1);
+		v[2] = b.get(p + 2);
+		v[3] = b.get(p + 3);
+		return v;
+	}
+
 	private static float[] floats(FloatBuffer b, int n) {
-		float[] v = new float[n];
+		return floats(b, new float[n]);
+	}
+
+	private static float[] floats(FloatBuffer b, float[] v) {
+		int n = v.length;
+		java.util.Arrays.fill(v, 0f);
 		for (int i = 0; i < n && b.position() + i < b.limit(); i++) {
 			v[i] = b.get(b.position() + i);
 		}
@@ -2963,7 +4875,7 @@ public final class MGL {
 	}
 
 	private static void setCap(final int cap, final boolean on) {
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				setCap(cap, on);
 			}
@@ -2971,18 +4883,19 @@ public final class MGL {
 			return;
 		}
 		switch (cap) {
-			case 0xBE2: st.blend = on; break;
-			case 0xBC0: st.alphaTest = on; break;
-			case 0xB71: st.depthTest = on; break;
-			case 0xB44: st.cull = on; break;
-			case 0xB60: st.fog = on; break;
-			case 0xB50: st.lighting = on; break;
-			case 0x4000: st.light0 = on; break;
-			case 0x4001: st.light1 = on; break;
-			case 0x8037: st.polyOffset = on; break;
-			case 0xC11: st.scissorTest = on; break;
+			case 0xBE2: st.blend = on; dirty |= D_PIPE; break;
+			case 0xBC0: st.alphaTest = on; dirty |= D_FS; break;
+			case 0xB71: st.depthTest = on; dirty |= D_DYN; break;
+			case 0xB44: st.cull = on; dirty |= D_DYN; break;
+			case 0xB60: st.fog = on; dirty |= D_FS; break;
+			case 0xB50: st.lighting = on; dirty |= D_VS; break;
+			case 0x4000: st.light0 = on; dirty |= D_VS; break;
+			case 0x4001: st.light1 = on; dirty |= D_VS; break;
+			case 0x8037: st.polyOffset = on; dirty |= D_DYN; break;
+			case 0xC11: st.scissorTest = on; dirty |= D_DYN; break;
 			case 0xDE1:
 				st.tex2d[fx()] = on;
+				dirty |= D_TEX;
 				if (unit == 0 && dev.graft.legacy.shaders.ShaderPipeline.active) {
 					dev.graft.legacy.shaders.ShaderPipeline.textureToggled(on);
 				}
@@ -3018,7 +4931,7 @@ public final class MGL {
 
 	public static void glAlphaFunc(final int func, final float ref) {
 		if (MGL.TR != null) MGL.tr("glAlphaFunc", func, ref); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glAlphaFunc(func, ref);
 			}
@@ -3027,6 +4940,7 @@ public final class MGL {
 		}
 		st.alphaFunc = func;
 		st.alphaRef = ref;
+		dirty |= D_FS;
 	}
 
 	public static void glBlendFunc(int s, int d) {
@@ -3036,7 +4950,7 @@ public final class MGL {
 
 	public static void glBlendFuncSeparate(final int sRgb, final int dRgb, final int sA, final int dA) {
 		if (MGL.TR != null) MGL.tr("glBlendFuncSeparate", sRgb, dRgb, sA, dA); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glBlendFuncSeparate(sRgb, dRgb, sA, dA);
 			}
@@ -3047,6 +4961,7 @@ public final class MGL {
 		st.dstRgb = dRgb;
 		st.srcA = sA;
 		st.dstA = dA;
+		dirty |= D_PIPE;
 	}
 
 	public static void glBlendFuncSeparateEXT(int sRgb, int dRgb, int sA, int dA) {
@@ -3056,7 +4971,7 @@ public final class MGL {
 
 	public static void glBlendEquation(final int mode) {
 		if (MGL.TR != null) MGL.tr("glBlendEquation", mode); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glBlendEquation(mode);
 			}
@@ -3064,11 +4979,12 @@ public final class MGL {
 			return;
 		}
 		st.blendEq = mode;
+		dirty |= D_PIPE;
 	}
 
 	public static void glDepthFunc(final int func) {
 		if (MGL.TR != null) MGL.tr("glDepthFunc", func); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glDepthFunc(func);
 			}
@@ -3076,11 +4992,12 @@ public final class MGL {
 			return;
 		}
 		st.depthFunc = func;
+		dirty |= D_DYN;
 	}
 
 	public static void glDepthMask(final boolean flag) {
 		if (MGL.TR != null) MGL.tr("glDepthMask", flag); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glDepthMask(flag);
 			}
@@ -3088,11 +5005,12 @@ public final class MGL {
 			return;
 		}
 		st.depthMask = flag;
+		dirty |= D_DYN;
 	}
 
 	public static void glColorMask(final boolean r, final boolean g, final boolean b, final boolean a) {
 		if (MGL.TR != null) MGL.tr("glColorMask", r, g, b, a); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glColorMask(r, g, b, a);
 			}
@@ -3100,11 +5018,12 @@ public final class MGL {
 			return;
 		}
 		st.colorMask = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
+		dirty |= D_PIPE;
 	}
 
 	public static void glCullFace(final int mode) {
 		if (MGL.TR != null) MGL.tr("glCullFace", mode); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glCullFace(mode);
 			}
@@ -3112,11 +5031,12 @@ public final class MGL {
 			return;
 		}
 		st.cullFace = mode;
+		dirty |= D_DYN;
 	}
 
 	public static void glPolygonOffset(final float factor, final float units) {
 		if (MGL.TR != null) MGL.tr("glPolygonOffset", factor, units); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glPolygonOffset(factor, units);
 			}
@@ -3125,6 +5045,7 @@ public final class MGL {
 		}
 		st.polyFactor = factor;
 		st.polyUnits = units;
+		dirty |= D_DYN;
 	}
 
 	// lunar-compat: remembered only so glGetInteger(GL_SHADE_MODEL) returns what was last set (GL_SMOOTH at start, as in
@@ -3138,6 +5059,22 @@ public final class MGL {
 
 	public static void glLineWidth(float width) {
 		if (MGL.TR != null) MGL.tr("glLineWidth", width); // lunar-trace
+	}
+
+	/** Lunar's emote renderer draws the bones as points while F3 is open; without a size they covered up to 511 x 511 pixels. */
+	public static void glPointSize(final float size) {
+		if (MGL.TR != null) MGL.tr("glPointSize", size); // lunar-trace
+		if (rec != null && record(new Op() {
+			public void run() {
+				glPointSize(size);
+			}
+		})) {
+			return;
+		}
+		if (size > 0f) { // else GL_INVALID_VALUE: no change
+			st.pointSize = size;
+			dirty |= D_VS;
+		}
 	}
 
 	public static void glLogicOp(int op) {
@@ -3182,14 +5119,23 @@ public final class MGL {
 		if (MGL.TR != null) MGL.tr("glClear", mask); // lunar-trace
 		flushBatch();
 		boolean c = (mask & 0x4000) != 0, d = (mask & 0x100) != 0;
-		if (c || d) {
-			beginPass(c, d);
+		if (!c && !d) {
+			return;
 		}
+		if (!MERGE_CLEARS || clearColors != null) {
+			beginPass(c, d);
+			return;
+		}
+		boolean open = renc != 0L && encFb == drawFb;
+		if (open && !c && (!encDepth || clearDepthInPass())) {
+			return; // no depth buffer: nothing to clear
+		}
+		holdClear(c, d);
 	}
 
 	public static void glViewport(int x, int y, int w, int h) {
 		if (MGL.TR != null) MGL.tr("glViewport", x, y, w, h); // lunar-trace
-		flushBatch();
+		dirty |= D_DYN;
 		vx = x;
 		vy = y;
 		vw = w;
@@ -3198,7 +5144,7 @@ public final class MGL {
 
 	public static void glScissor(int x, int y, int w, int h) {
 		if (MGL.TR != null) MGL.tr("glScissor", x, y, w, h); // lunar-trace
-		flushBatch();
+		dirty |= D_DYN;
 		sx = x;
 		sy = y;
 		sw = w;
@@ -3207,15 +5153,15 @@ public final class MGL {
 
 	public static void glPushAttrib(int mask) {
 		if (MGL.TR != null) MGL.tr("glPushAttrib", mask); // lunar-trace
-		flushBatch();
-		attribStack.add(st.copy());
+		attribStack.add(st.copyTo(attribFree.isEmpty() ? new State() : attribFree.remove(attribFree.size() - 1)));
 	}
 
 	public static void glPopAttrib() {
 		if (MGL.TR != null) MGL.tr("glPopAttrib"); // lunar-trace
-		flushBatch();
 		if (!attribStack.isEmpty()) {
+			attribFree.add(st);
 			st = attribStack.remove(attribStack.size() - 1);
+			dirty = D_ALL;
 		}
 	}
 
@@ -3308,6 +5254,7 @@ public final class MGL {
 			case 0xB62: return st.fogDensity; // GL_FOG_DENSITY
 			case 0xB63: return st.fogStart; // GL_FOG_START
 			case 0xB64: return st.fogEnd; // GL_FOG_END
+			case 0xB11: return st.pointSize; // GL_POINT_SIZE
 			case 0x8038: return st.polyFactor; // GL_POLYGON_OFFSET_FACTOR
 			case 0x2A00: return st.polyUnits; // GL_POLYGON_OFFSET_UNITS
 			case 0xB73: return (float)clearDepth; // GL_DEPTH_CLEAR_VALUE
@@ -3331,6 +5278,7 @@ public final class MGL {
 	private static final int SCALED_FB = -100, SCALED_COLOR = -101, SCALED_DEPTH = -102;
 	private static int scaledFor = -1, mainRead;
 	private static float scaledFactor = 1f;
+	private static final boolean SCALE_DIRECT = !"false".equals(System.getProperty("graft.scaleDirect"));
 	private static long scaler, scalerOut;
 	private static final int[] scalerKey = new int[4];
 	private static Boolean metalFx;
@@ -3347,6 +5295,8 @@ public final class MGL {
 	/** Starts drawing the world into a w x h stand-in for framebuffer `main` (0 = the window). */
 	static boolean beginScaled(int main, int w, int h) {
 		flushBatch();
+		dirty = D_ALL;
+		flushClears();
 		Tex c = tex(SCALED_COLOR);
 		if (c.mtl == 0L || c.w != w || c.h != h) {
 			if (c.mtl != 0L) {
@@ -3393,6 +5343,7 @@ public final class MGL {
 	/** Upscales the scaled world into the real framebuffer with the MetalFX spatial scaler and restores bindings. */
 	static void endScaled() {
 		flushBatch();
+		flushWindow();
 		int main = scaledFor;
 		scaledFor = -1;
 		if (drawFb == SCALED_FB) {
@@ -3403,15 +5354,18 @@ public final class MGL {
 		}
 		endEncoders();
 		Tex src = textures.get(SCALED_COLOR);
-		long dst = main == 0 ? defColor : 0L;
-		int dw = defW, dh = defH;
+		long dst = main == 0 ? fbColor(0) : 0L; // with a held clear applied
+		endEncoders();
+		int dw = defW, dh = defH, format = BGRA8;
 		if (main != 0) {
 			Fbo f = fbos.get(main);
 			Tex t = f == null ? null : textures.get(f.color[0]);
 			if (t == null || t.mtl == 0L) {
 				return;
 			}
+			own(t, true); // lunar-lend: the scaler writes all of it
 			dst = t.mtl;
+			format = t.format;
 			dw = t.w;
 			dh = t.h;
 		}
@@ -3421,6 +5375,7 @@ public final class MGL {
 		if (scaler == 0L || scalerKey[0] != src.w || scalerKey[1] != src.h || scalerKey[2] != dw || scalerKey[3] != dh) {
 			releaseObject(scaler);
 			releaseObject(scalerOut);
+			scalerOut = 0L;
 			long desc = send(send(cls("MTLFXSpatialScalerDescriptor"), "alloc"), "init");
 			send(desc, "setInputWidth:", src.w);
 			send(desc, "setInputHeight:", src.h);
@@ -3434,22 +5389,34 @@ public final class MGL {
 			if (scaler == 0L) {
 				return;
 			}
-			// MetalFX writes its own output texture (with the usage it asks for); a blit copies it into the target.
-			long d = objc_msgSend(cls("MTLTextureDescriptor"), sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), BGRA8, dw, dh, 0L);
-			send(d, "setUsage:", send(scaler, "outputTextureUsage") | 1L);
-			send(d, "setStorageMode:", 2L);
-			scalerOut = send(device, "newTextureWithDescriptor:", d);
 			scalerKey[0] = src.w;
 			scalerKey[1] = src.h;
 			scalerKey[2] = dw;
 			scalerKey[3] = dh;
 		}
+		// lunar-scale: the scaler draws into the target itself when it asks for no more than newTexture gives it (render target
+		// and shader read, as on Apple GPUs). Otherwise, as before, into a texture of its own that a blit copies: that copy
+		// cost 0.17 ms and more at 3600x2200.
+		boolean direct = SCALE_DIRECT && format == BGRA8 && (send(scaler, "outputTextureUsage") & ~5L) == 0L;
+		if (!direct && scalerOut == 0L) {
+			long d = objc_msgSend(cls("MTLTextureDescriptor"), sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), BGRA8, dw, dh, 0L);
+			send(d, "setUsage:", send(scaler, "outputTextureUsage") | 1L);
+			send(d, "setStorageMode:", 2L);
+			scalerOut = send(device, "newTextureWithDescriptor:", d);
+		}
 		send(scaler, "setColorTexture:", src.mtl);
-		send(scaler, "setOutputTexture:", scalerOut);
+		send(scaler, "setOutputTexture:", direct ? dst : scalerOut);
 		send(scaler, "setInputContentWidth:", src.w);
 		send(scaler, "setInputContentHeight:", src.h);
 		send(scaler, "encodeToCommandBuffer:", cmd());
-		Objc.texToTex(blit(), scalerOut, 0, 0, dw, dh, dst, 0, 0, 0);
+		if (!direct) {
+			Objc.texToTex(blit(), scalerOut, 0, 0, dw, dh, dst, 0, 0, 0);
+			endEncoders();
+		}
+		if (PARK && partN[frame] < 4) { // lunar-park: the world on its way now, the pass after it alone in its command buffer
+			commitPart(cmd);
+			cmd = 0L;
+		}
 	}
 
 	/** glDrawBuffers: which color attachment each fragment output writes (per framebuffer, as in GL). */
@@ -3475,6 +5442,7 @@ public final class MGL {
 			return;
 		}
 		flushBatch();
+		flushClears();
 		f.draw = draw;
 		if (encFb == drawFb) {
 			endEncoders();
@@ -3575,7 +5543,7 @@ public final class MGL {
 			case 0x821B: return 2; // GL_MAJOR_VERSION, matching glGetString(GL_VERSION) "2.1 Graft"
 			case 0x821C: return 1; // GL_MINOR_VERSION
 			case 0x8894: return arrayBuffer; // GL_ARRAY_BUFFER_BINDING (glBindBuffer)
-			case 0x8895: return elementBuffer; // GL_ELEMENT_ARRAY_BUFFER_BINDING (glBindBuffer; nothing draws from it)
+			case 0x8895: return elementBuffer; // GL_ELEMENT_ARRAY_BUFFER_BINDING (glBindBuffer)
 			case 0x85B5: return 0; // GL_VERTEX_ARRAY_BINDING: vertex array objects are not modelled
 			case 0xBE1: case 0x80C9: return st.srcRgb; // GL_BLEND_SRC, GL_BLEND_SRC_RGB (glBlendFunc[Separate])
 			case 0xBE0: case 0x80C8: return st.dstRgb; // GL_BLEND_DST, GL_BLEND_DST_RGB
@@ -3653,7 +5621,7 @@ public final class MGL {
 
 	public static void glMatrixMode(final int mode) {
 		if (MGL.TR != null) MGL.tr("glMatrixMode", mode); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glMatrixMode(mode);
 			}
@@ -3665,7 +5633,7 @@ public final class MGL {
 
 	public static void glLoadIdentity() {
 		if (MGL.TR != null) MGL.tr("glLoadIdentity"); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glLoadIdentity();
 			}
@@ -3677,7 +5645,7 @@ public final class MGL {
 
 	public static void glPushMatrix() {
 		if (MGL.TR != null) MGL.tr("glPushMatrix"); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glPushMatrix();
 			}
@@ -3704,13 +5672,14 @@ public final class MGL {
 
 	public static void glPopMatrix() {
 		if (MGL.TR != null) MGL.tr("glPopMatrix"); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glPopMatrix();
 			}
 		})) {
 			return;
 		}
+		dirty |= matrixMode == 0x1701 || matrixMode == 0x1702 ? D_PT : D_XF;
 		switch (matrixMode) {
 			case 0x1701: if (prTop > 0) prTop--; break;
 			case 0x1702: if (texTop[fx()] > 0) texTop[fx()]--; break;
@@ -3720,7 +5689,7 @@ public final class MGL {
 
 	public static void glTranslatef(final float x, final float y, final float z) {
 		if (MGL.TR != null) MGL.tr("glTranslatef", x, y, z); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glTranslatef(x, y, z);
 			}
@@ -3740,7 +5709,7 @@ public final class MGL {
 
 	public static void glScalef(final float x, final float y, final float z) {
 		if (MGL.TR != null) MGL.tr("glScalef", x, y, z); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glScalef(x, y, z);
 			}
@@ -3762,11 +5731,18 @@ public final class MGL {
 
 	public static void glRotatef(final float angle, final float ax, final float ay, final float az) {
 		if (MGL.TR != null) MGL.tr("glRotatef", angle, ax, ay, az); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glRotatef(angle, ax, ay, az);
 			}
 		})) {
+			return;
+		}
+		if (angle == 0) {
+			return; // lunar-cpu: the matrix below is exactly the identity (cos 1, sin 0)
+		}
+		if ((ay == 0 ? 0 : 1) + (ax == 0 ? 0 : 1) + (az == 0 ? 0 : 1) == 1 && Math.abs(ax + ay + az) == 1) {
+			rotateAxis(angle, ax, ay, az);
 			return;
 		}
 		float len = (float)Math.sqrt(ax * ax + ay * ay + az * az);
@@ -3784,10 +5760,28 @@ public final class MGL {
 		multCur(r);
 	}
 
+	/**
+	 * lunar-cpu: glRotatef about a coordinate axis (nearly all of them): the products of the general form below that are not
+	 * multiplied by zero, in the same order, so the result has the same bits (a zero may differ in sign).
+	 */
+	private static void rotateAxis(float angle, float ax, float ay, float az) {
+		double rad = Math.toRadians(angle);
+		float c = (float)Math.cos(rad), s = (float)Math.sin(rad), k = 1 - c + c;
+		float[] m = mat();
+		int i = ax != 0 ? 4 : ay != 0 ? 8 : 0, j = ax != 0 ? 8 : ay != 0 ? 0 : 4, a = ax != 0 ? 0 : ay != 0 ? 4 : 8; // axis columns i -> j, axis a
+		s *= ax + ay + az;
+		for (int r = 0; r < 4; r++) {
+			float p = m[i + r], q = m[j + r];
+			m[i + r] = p * c + q * s;
+			m[j + r] = q * c - p * s;
+			m[a + r] *= k;
+		}
+	}
+
 	public static void glMultMatrix(FloatBuffer m) {
 		if (MGL.TR != null) MGL.tr("glMultMatrix", m); // lunar-trace
 		final float[] v = floats(m, 16);
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				multCur(v);
 			}
@@ -3799,7 +5793,7 @@ public final class MGL {
 
 	public static void glOrtho(final double l, final double r, final double b, final double t, final double n, final double f) {
 		if (MGL.TR != null) MGL.tr("glOrtho", l, r, b, t, n, f); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glOrtho(l, r, b, t, n, f);
 			}
@@ -3834,9 +5828,12 @@ public final class MGL {
 
 	public static void glLight(int light, int pname, FloatBuffer params) {
 		if (MGL.TR != null) MGL.tr("glLight", light, pname, params); // lunar-trace
+		if (pname == 0x1202 && rec == null) {
+			return; // GL_SPECULAR, which light() does not use: a quarter of the calls
+		}
 		final int l = light, pn = pname;
-		final float[] v = floats(params, 4);
-		if (record(new Op() {
+		final float[] v = params4(params);
+		if (rec != null && record(new Op() {
 			public void run() {
 				light(l, pn, v);
 			}
@@ -3854,7 +5851,7 @@ public final class MGL {
 		switch (pname) {
 			case 0x1203: { // GL_POSITION, stored in eye space
 				float[] m = mvStack[mvTop];
-				float[] d = l0 ? st.l0dir : st.l1dir;
+				float[] d = lightDir;
 				for (int r = 0; r < 3; r++) {
 					d[r] = m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3];
 				}
@@ -3864,28 +5861,43 @@ public final class MGL {
 					d[1] /= len;
 					d[2] /= len;
 				}
+				setLight(l0 ? st.l0dir : st.l1dir, d, 3);
 				break;
 			}
-			case 0x1201: System.arraycopy(v, 0, l0 ? st.l0diff : st.l1diff, 0, 4); break;
-			case 0x1200: System.arraycopy(v, 0, l0 ? st.l0amb : st.l1amb, 0, 4); break;
+			case 0x1201: setLight(l0 ? st.l0diff : st.l1diff, v, 4); break;
+			case 0x1200: setLight(l0 ? st.l0amb : st.l1amb, v, 4); break;
 			default:
+		}
+	}
+
+	private static final float[] lightDir = new float[3];
+
+	/** lunar-cpu: entity code sets all of the lighting for every chest and item, nearly always to what it is already. */
+	private static void setLight(float[] to, float[] v, int n) {
+		for (int i = 0; i < n; i++) {
+			if (Float.floatToRawIntBits(to[i]) != Float.floatToRawIntBits(v[i])) {
+				System.arraycopy(v, 0, to, 0, n);
+				dirty |= D_VS;
+				return;
+			}
 		}
 	}
 
 	public static void glLightModel(int pname, FloatBuffer params) {
 		if (MGL.TR != null) MGL.tr("glLightModel", pname, params); // lunar-trace
-		final float[] v = floats(params, 4);
+		final float[] v = params4(params);
 		if (pname != 0xB53) {
 			return;
 		}
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				System.arraycopy(v, 0, st.modelAmb, 0, 4);
+				dirty |= D_VS;
 			}
 		})) {
 			return;
 		}
-		System.arraycopy(v, 0, st.modelAmb, 0, 4);
+		setLight(st.modelAmb, v, 4);
 	}
 
 	public static void glFogi(int pname, int param) {
@@ -3899,13 +5911,14 @@ public final class MGL {
 	}
 
 	private static void fog(final int pname, final float v) {
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				fog(pname, v);
 			}
 		})) {
 			return;
 		}
+		dirty |= D_FS;
 		switch (pname) {
 			case 0xB65: st.fogMode = (int)v; break;
 			case 0xB62: st.fogDensity = v; break;
@@ -3918,15 +5931,17 @@ public final class MGL {
 	public static void glFog(int pname, FloatBuffer params) {
 		if (MGL.TR != null) MGL.tr("glFog", pname, params); // lunar-trace
 		if (pname == 0xB66) {
-			final float[] v = floats(params, 4);
-			if (record(new Op() {
+			final float[] v = params4(params);
+			if (rec != null && record(new Op() {
 				public void run() {
 					System.arraycopy(v, 0, st.fogColor, 0, 4);
+					dirty |= D_FS;
 				}
 			})) {
 				return;
 			}
 			System.arraycopy(v, 0, st.fogColor, 0, 4);
+			dirty |= D_FS;
 		} else {
 			fog(pname, params.get(params.position()));
 		}
@@ -3936,7 +5951,7 @@ public final class MGL {
 
 	public static void glColor4f(final float r, final float g, final float b, final float a) {
 		if (MGL.TR != null) MGL.tr("glColor4f", r, g, b, a); // lunar-trace
-		if (immMode < 0 && record(new Op() {
+		if (rec != null && immMode < 0 && record(new Op() {
 			public void run() {
 				glColor4f(r, g, b, a);
 			}
@@ -3947,6 +5962,7 @@ public final class MGL {
 		color[1] = g;
 		color[2] = b;
 		color[3] = a;
+		dirty |= D_CONST;
 	}
 
 	public static void glColor3ub(byte r, byte g, byte b) {
@@ -3972,7 +5988,7 @@ public final class MGL {
 
 	public static void glNormal3f(final float x, final float y, final float z) {
 		if (MGL.TR != null) MGL.tr("glNormal3f", x, y, z); // lunar-trace
-		if (immMode < 0 && record(new Op() {
+		if (rec != null && immMode < 0 && record(new Op() {
 			public void run() {
 				glNormal3f(x, y, z);
 			}
@@ -3982,11 +5998,12 @@ public final class MGL {
 		normal[0] = x;
 		normal[1] = y;
 		normal[2] = z;
+		dirty |= D_CONST;
 	}
 
 	public static void glTexCoord2f(final float s, final float t) {
 		if (MGL.TR != null) MGL.tr("glTexCoord2f", s, t); // lunar-trace
-		if (immMode < 0 && record(new Op() {
+		if (rec != null && immMode < 0 && record(new Op() {
 			public void run() {
 				glTexCoord2f(s, t);
 			}
@@ -3995,11 +6012,12 @@ public final class MGL {
 		}
 		tc0[0] = s;
 		tc0[1] = t;
+		dirty |= D_CONST;
 	}
 
 	public static void glMultiTexCoord2f(final int target, final float s, final float t) {
 		if (MGL.TR != null) MGL.tr("glMultiTexCoord2f", target, s, t); // lunar-trace
-		if (immMode < 0 && record(new Op() {
+		if (rec != null && immMode < 0 && record(new Op() {
 			public void run() {
 				glMultiTexCoord2f(target, s, t);
 			}
@@ -4010,6 +6028,7 @@ public final class MGL {
 		if (tc != null) {
 			tc[0] = s;
 			tc[1] = t;
+			dirty |= D_CONST;
 		}
 	}
 
@@ -4220,6 +6239,71 @@ public final class MGL {
 		drawArraysImpl(mode, first, count);
 	}
 
+	/**
+	 * Indexed draw from the bound element array buffer. Lunar draws emote models with it (three vertex buffers, triangles,
+	 * 32-bit indices); without it they were invisible. Not recorded into display lists.
+	 */
+	public static void glDrawElements(int mode, int count, int type, long offset) {
+		if (MGL.TR != null) MGL.tr("glDrawElements", mode, count, type, offset); // lunar-trace
+		int size = type == 0x1401 ? 1 : type == 0x1403 ? 2 : type == 0x1405 ? 4 : 0;
+		Vbo v = vbos.get(elementBuffer);
+		if (count <= 0) {
+			return;
+		}
+		if (rec != null || size == 0 || v == null || v.buf == 0L || offset < 0L || offset % size != 0L || offset + (long)count * size > v.size) {
+			warnOnce(rec != null ? "glDrawElements in a display list" : "glDrawElements without valid indices");
+			return;
+		}
+		ByteBuffer ix = Objc.wrap(v.cpu + offset, (long)count * size).order(ByteOrder.nativeOrder()); // wrap: big-endian
+		int max = 0;
+		for (int i = 0; i < count; i++) {
+			int k = index(ix, i, size);
+			if (k < 0) {
+				warnOnce("glDrawElements index over 2^31");
+				return;
+			}
+			max = Math.max(max, k);
+		}
+		flushBatch();
+		dGeneric = true;
+		boolean program = Programs.current != null;
+		if (!gatherArrays(0, max + 1, null) || !prepareDraw(program)) {
+			return;
+		}
+		if (TR != null) trDraw(mode, count); // lunar-trace
+		long base = bindVertices(program);
+		long prim = mode == 0 ? 0 : mode == 1 ? 1 : mode == 2 || mode == 3 ? 2 : mode == 4 || mode == 6 || mode == 7 || mode == 9 ? 3 : 4;
+		long buf = v.buf, at = offset, n = count, metalType = size == 2 ? 0L : 1L;
+		boolean fan = mode == 6 || mode == 9, quads = mode == 7, loop = mode == 2;
+		if (fan || quads || loop || size == 1) { // shapes or index types Metal does not have: written out as 32-bit indices
+			n = fan ? (count - 2) * 3L : quads ? count / 4 * 6L : loop ? count + 1L : count;
+			if (n <= 0L) {
+				return;
+			}
+			alloc(n * 4L);
+			for (int i = 0; i < n; i++) {
+				int from = fan ? i % 3 == 0 ? 0 : i / 3 + i % 3 : quads ? i / 6 * 4 + QUAD[i % 6] : i == count ? 0 : i;
+				rView.putInt((int)rOff + i * 4, index(ix, from, size));
+			}
+			buf = rBuf;
+			at = rOff;
+			metalType = 1L;
+		} else { // as in gatherArrays: a later glBufferSubData must not change these indices
+			long end = offset + (long)count * size;
+			v.drawnLo = v.drawn ? Math.min(v.drawnLo, offset) : offset;
+			v.drawnHi = v.drawn ? Math.max(v.drawnHi, end) : end;
+			v.drawn = true;
+		}
+		drawCalls++;
+		objc_msgSend(renc, S_DRAW_IDX_INST, prim, n, metalType, buf, at, 1L, base, 0L);
+	}
+
+	private static final int[] QUAD = {0, 1, 2, 0, 2, 3};
+
+	private static int index(ByteBuffer b, int i, int size) {
+		return size == 4 ? b.getInt(i * 4) : size == 2 ? b.getShort(i * 2) & 0xFFFF : b.get(i) & 0xFF;
+	}
+
 	// ---- display lists
 
 	public static int glGenLists(int range) {
@@ -4235,6 +6319,11 @@ public final class MGL {
 		DList old = lists.remove(list);
 		release(old);
 		rec = new DList();
+		rec.data = recData; // lunar-cpu: the last list's memory (Lunar compiles a list per new line of text; 64 KB zeroed each)
+		if (recData != null) {
+			((Buffer)recData).clear();
+			recData = null;
+		}
 		recId = list;
 	}
 
@@ -4248,13 +6337,14 @@ public final class MGL {
 		if (l.data != null && l.data.position() > 0) {
 			l.buf = objc_msgSend(device, sel("newBufferWithBytes:length:options:"), Objc.address(l.data), (long)l.data.position(), 0L);
 		}
+		recData = l.data;
 		l.data = null;
 		lists.put(recId, l);
 	}
 
 	public static void glCallList(final int list) {
 		if (MGL.TR != null) MGL.tr("glCallList", list); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glCallList(list);
 			}
@@ -4293,7 +6383,10 @@ public final class MGL {
 	public static void glDeleteTextures(int id) {
 		if (MGL.TR != null) MGL.tr("glDeleteTextures", id); // lunar-trace
 		flushBatch();
+		flushClears();
 		Tex t = textures.remove(id);
+		unlend(t); // lunar-lend
+		dirty |= D_TEX;
 		if (t != null && t.mtl != 0L) {
 			send(t.mtl, "release");
 		}
@@ -4301,7 +6394,7 @@ public final class MGL {
 
 	public static void glBindTexture(final int target, final int id) {
 		if (MGL.TR != null) MGL.tr("glBindTexture", target, id); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glBindTexture(target, id);
 			}
@@ -4309,6 +6402,7 @@ public final class MGL {
 			return;
 		}
 		bound[unit] = id;
+		dirty |= D_TEX;
 	}
 
 	public static void glActiveTexture(int texture) {
@@ -4323,16 +6417,18 @@ public final class MGL {
 
 	public static void glTexParameteri(int target, int pname, int param) {
 		if (MGL.TR != null) MGL.tr("glTexParameteri", target, pname, param); // lunar-trace
-		flushBatch();
+		if (Programs.current != null) {
+			flushBatch();
+		}
 		Tex t = tex(bound[unit]);
 		if (t == null) {
 			return;
 		}
-		switch (pname) {
-			case 0x2801: t.minF = param; break;
-			case 0x2800: t.magF = param; break;
-			case 0x2802: t.wrapS = param; break;
-			case 0x2803: t.wrapT = param; break;
+		switch (pname) { // lunar-cpu: the value it has already keeps the sampler
+			case 0x2801: if (t.minF == param) return; t.minF = param; break;
+			case 0x2800: if (t.magF == param) return; t.magF = param; break;
+			case 0x2802: if (t.wrapS == param) return; t.wrapS = param; break;
+			case 0x2803: if (t.wrapT == param) return; t.wrapT = param; break;
 			case 0x813D: t.maxLevel = param; break;
 			case 0x884C: t.compareMode = param; t.compareSampler = 0L; return; // GL_TEXTURE_COMPARE_MODE
 			case 0x884D: t.compareFunc = param; t.compareSampler = 0L; return; // GL_TEXTURE_COMPARE_FUNC
@@ -4340,6 +6436,7 @@ public final class MGL {
 			default: return;
 		}
 		t.sampler = 0L;
+		dirty |= D_TEX;
 	}
 
 	public static void glTexParameterf(int target, int pname, float param) {
@@ -4349,13 +6446,14 @@ public final class MGL {
 
 	public static void glTexEnvi(final int target, final int pname, final int param) {
 		if (MGL.TR != null) MGL.tr("glTexEnvi", target, pname, param); // lunar-trace
-		if (record(new Op() {
+		if (rec != null && record(new Op() {
 			public void run() {
 				glTexEnvi(target, pname, param);
 			}
 		})) {
 			return;
 		}
+		dirty |= D_FS;
 		if (pname == 0x2200) {
 			st.env[fx()] = param;
 		} else if (pname == 0x8571) {
@@ -4375,16 +6473,18 @@ public final class MGL {
 	public static void glTexEnv(int target, int pname, FloatBuffer params) {
 		if (MGL.TR != null) MGL.tr("glTexEnv", target, pname, params); // lunar-trace
 		if (pname == 0x2201) {
-			final float[] v = floats(params, 4);
+			final float[] v = params4(params);
 			final int u = fx();
-			if (record(new Op() {
+			if (rec != null && record(new Op() {
 				public void run() {
 					System.arraycopy(v, 0, st.envColor[u], 0, 4);
+					dirty |= D_FS;
 				}
 			})) {
 				return;
 			}
 			System.arraycopy(v, 0, st.envColor[u], 0, 4);
+			dirty |= D_FS;
 		}
 	}
 
@@ -4524,6 +6624,7 @@ public final class MGL {
 		if (MGL.TR != null) MGL.tr("glCopyTexSubImage2D", target, level, xoffset, yoffset, x, y, width, height); // lunar-trace
 		flushBatch();
 		Tex t = textures.get(bound[unit]);
+		own(t, false); // lunar-lend
 		long src = t != null && t.format == DEPTH32F ? fbDepth(readFb) : fbColor(readFb); // depth textures copy the depth buffer
 		if (t == null || t.mtl == 0L || src == 0L || width <= 0 || height <= 0) {
 			return;
@@ -4539,7 +6640,7 @@ public final class MGL {
 	}
 
 	// lunar-compat: the GL_ELEMENT_ARRAY_BUFFER binding. Kept so glGetInteger(GL_ELEMENT_ARRAY_BUFFER_BINDING) round-trips
-	// and glBufferData/glBufferSubData on that target have a buffer to fill. MGL has no glDrawElements: nothing draws from it.
+	// and glBufferData/glBufferSubData on that target have a buffer to fill. glDrawElements reads its indices from it.
 	private static int elementBuffer;
 
 	public static void glBindBuffer(int target, int buffer) {
@@ -4760,6 +6861,7 @@ public final class MGL {
 
 	public static void glDeleteFramebuffers(int fb) {
 		if (MGL.TR != null) MGL.tr("glDeleteFramebuffers", fb); // lunar-trace
+		flushClears();
 		fbos.remove(fb);
 		if (encFb == fb) {
 			endEncoders();
@@ -4774,6 +6876,7 @@ public final class MGL {
 	public static void glFramebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
 		if (MGL.TR != null) MGL.tr("glFramebufferTexture2D", target, attachment, textarget, texture, level); // lunar-trace
 		flushBatch();
+		flushClears();
 		int fb = target == 0x8CA8 ? readFb : drawFb;
 		Fbo f = fbos.get(fb);
 		if (f == null || fb == SCALED_FB) { // render scale: the stand-in keeps its own (smaller) attachments
@@ -4802,6 +6905,7 @@ public final class MGL {
 
 	public static void glDeleteRenderbuffers(int rb) {
 		if (MGL.TR != null) MGL.tr("glDeleteRenderbuffers", rb); // lunar-trace
+		flushClears();
 		Long d = renderbuffers.remove(rb);
 		if (d != null) {
 			send(d, "release");
@@ -4814,6 +6918,7 @@ public final class MGL {
 		if (boundRb == 0) {
 			return;
 		}
+		flushClears();
 		Long old = renderbuffers.remove(boundRb);
 		if (old != null) {
 			send(old, "release");
@@ -4823,6 +6928,7 @@ public final class MGL {
 
 	public static void glFramebufferRenderbuffer(int target, int attachment, int rbTarget, int rb) {
 		if (MGL.TR != null) MGL.tr("glFramebufferRenderbuffer", target, attachment, rbTarget, rb); // lunar-trace
+		flushClears();
 		Fbo f = fbos.get(target == 0x8CA8 ? readFb : drawFb);
 		if (f != null && (attachment == 0x8D00 || attachment == 0x821A)) {
 			f.depth = rb;
@@ -4891,8 +6997,11 @@ public final class MGL {
 		}
 		device = dev;
 		pool = objc_autoreleasePoolPush();
+		poolThread = Thread.currentThread();
 		queue = send(device, "newCommandQueue");
 		long lib = library();
+		fixedLib = lib;
+		clearVfn = send(lib, "newFunctionWithName:", nsString("clearvert"));
 		vfn = send(lib, "newFunctionWithName:", nsString("vmain"));
 		ffn = send(lib, "newFunctionWithName:", nsString("fmain"));
 		tvfn = send(lib, "newFunctionWithName:", nsString("tvert"));
@@ -4906,6 +7015,7 @@ public final class MGL {
 		px.putInt(0, -1);
 		upload(white, 0, 0, 0, 1, 1, Objc.address(px), false);
 		LOG.info("Graft: Metal renderer active on {}", string(send(device, "name")));
+		buildSwap();
 	}
 
 	private MGL() {
@@ -5027,14 +7137,15 @@ public final class MGL {
 					+ " pacing=" + (PRESENT_PACING && !vsync) + " shown=" + (ftPresented - ftPresentedStart) + " frames"
 					+ " background=" + ftInactive + " frames" // lunar-perf: frames drawn while the window was not in front
 					+ " display-locked=" + (paceSync == 1) + " (off the display clock: " + ftUnsynced + " frames, held: " + ftHeld
-					+ ", dropped for a newer one: " + ftNewer + ", refreshes with nothing new: " + ftMissed
+					+ ", dropped for a newer one: " + ftNewer + ", of those not drawn: " + ftUnseen + " (parts drawn after all: " + ftUnseenSent + ")" + ", refreshes with nothing new: " + ftMissed
 					+ ", limiter on the display clock: " + ftLocked + " frames)"
 					+ " frame-blend=" + (blendOn && blendFailed == 0) + " (frames mixed into a shown one: " + ftBlended + ")"
 					+ " gpu-aware=" + paceGpu + " (GPU delay estimate: " + gpuLat / 1000L + " us)"
-					+ " frame-grid=" + (gridMode == 0 ? "off" : gridMode == 1 ? "auto" : String.valueOf(gridMode)) + " (frames per refresh now: " + gridK
+					+ " late-draw=" + lateOn + (lateHeavy ? " (too heavy, runs free)" : "") + " frame-grid=" + (gridMode == 0 ? "off" : gridMode == 1 ? "auto" : String.valueOf(gridMode)) + " (frames per refresh now: " + gridK
 					+ ", most: " + gridMax + ", shown by " + (gridSlot ? "place" : "hand-over time") + ", frames on the grid: " + ftGrid + ", longer than their step: " + ftGridOver + ", stepped down: " + ftGridDrops
 					+ " times, cost of a frame: " + gridCost / 1000L + " us, GPU run: " + gpuRun / 1000L + " us, lead: " + gridLead / 1000L + " us)"
 					+ " frames-ahead=" + (frames - 1) + " own-present-buffer=" + paceSplit + " present-sync=" + (vsync || paceDispSync)
+					+ " async-present=" + apOn() + " (replaced before the display took them: " + ftReplaced + ")" + " render-priority=" + prioOn
 					+ " tuning=" + paceBoundary / 1000L + "/" + paceHold / 1000L + "/" + (paceNewer ? 1 : 0) + "/" + (paceLock ? 1 : 0) + "/" + paceSafety / 1000L;
 				ftData = null;
 				ftX = null;
@@ -5046,7 +7157,7 @@ public final class MGL {
 			try {
 				// lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us] [gpu-aware 0|1] [grid 0-8] [frames ahead 1-3]
 				// [own present buffer 0|1] [display-synced presents 0|1] [drawables 0|2|3] [most frames per refresh 1-8]
-				// [grid budget percent] [shown frame by its place on the grid 0|1]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit, paceDispSync
+				// [grid budget percent] [shown frame by its place on the grid 0|1] [late drawing 0|1] [its aim us]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit, paceDispSync
 				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing");
 				if (tune.exists()) {
 					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
@@ -5100,6 +7211,11 @@ public final class MGL {
 					if (f.length > 13) {
 						gridSlot = !"0".equals(f[13]);
 					}
+					if (f.length > 15) { // lunar-late
+						lateOn = !"0".equals(f[14]);
+						lateAim = Math.max(-4000, Math.min(4000, Integer.parseInt(f[15]))) * 1000L;
+						gridReset();
+					}
 				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
 				if (req.exists()) {
@@ -5116,7 +7232,7 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
-					ftHeld = ftNewer = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = ftGridDrops = 0; // lunar-perf
+					ftReplaced = ftHeld = ftNewer = ftUnseen = ftUnseenSent = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = ftGridDrops = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftX = new long[FT_MAX * FTX_COLS]; // lunar-pace
 					ftData = new long[FT_MAX * FT_COLS];

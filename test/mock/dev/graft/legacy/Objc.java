@@ -50,15 +50,21 @@ final class Objc {
 
 	static final Map<Long, MBuf> bufs = new HashMap<Long, MBuf>();
 	static final Map<Long, MTex> texs = new HashMap<Long, MTex>();
-	static final Map<Long, int[]> texDescs = new HashMap<Long, int[]>();
+	static final Map<Long, int[]> texDescs = new java.util.concurrent.ConcurrentHashMap<Long, int[]>();
 	private static final Map<String, Long> selIds = new HashMap<String, Long>();
-	private static final Map<Long, String> selNames = new HashMap<Long, String>();
+	private static final Map<Long, String> selNames = new java.util.concurrent.ConcurrentHashMap<Long, String>();
 	private static long nextHandle = 0x1000;
 	/** {buffer handle, offset, index} of every setVertexBuffer:offset:atIndex:, and draw markers {-1, count, 0}. */
 	static final List<long[]> vbufLog = new ArrayList<long[]>();
+	static final long[] vbufs = new long[31];
 	static int draws;
 
-	private static long handle() {
+	/** Present tests: "selector thread argument" of the calls below, in order; nextDrawable waits while the gate is there. */
+	static final List<String> presentLog = java.util.Collections.synchronizedList(new ArrayList<String>());
+	static volatile java.util.concurrent.CountDownLatch drawableGate;
+	static volatile boolean noDrawable;
+
+	private static synchronized long handle() {
 		return nextHandle += 16;
 	}
 
@@ -81,6 +87,21 @@ final class Objc {
 			throw new IllegalStateException("unknown selector " + sel);
 		}
 		switch (s) {
+			case "nextDrawable": {
+				presentLog.add(s + ' ' + Thread.currentThread().getName() + " 0");
+				java.util.concurrent.CountDownLatch gate = drawableGate;
+				if (gate != null) {
+					try {
+						gate.await();
+					} catch (InterruptedException e) {
+						throw new IllegalStateException(e);
+					}
+				}
+				return noDrawable ? 0L : handle();
+			}
+			case "encodeSignalEvent:value:":
+			case "encodeWaitForEvent:value:": presentLog.add(s + ' ' + Thread.currentThread().getName() + ' ' + b); return 0L;
+			case "presentDrawable:": presentLog.add(s + ' ' + Thread.currentThread().getName() + " 0"); return 0L;
 			case "newBufferWithLength:options:": return newBuf(a, 0L);
 			case "newBufferWithBytes:length:options:": return newBuf(b, a);
 			case "contents": return bufs.get(self).addr;
@@ -111,7 +132,8 @@ final class Objc {
 			}
 			case "width": return texs.containsKey(self) ? texs.get(self).w : 0;
 			case "height": return texs.containsKey(self) ? texs.get(self).h : 0;
-			case "setVertexBuffer:offset:atIndex:": vbufLog.add(new long[] {a, b, c}); return 0L;
+			case "setVertexBuffer:offset:atIndex:": vbufLog.add(new long[] {a, b, c}); vbufs[(int)c] = a; return 0L;
+			case "setVertexBufferOffset:atIndex:": vbufLog.add(new long[] {vbufs[(int)b], a, b}); return 0L;
 			case "drawPrimitives:vertexStart:vertexCount:": draws++; vbufLog.add(new long[] {-1, c, 0}); return 0L;
 			default: return handle();
 		}
@@ -172,6 +194,10 @@ final class Objc {
 	}
 
 	static long objc_msgSend(long self, long sel, long a, long b, long c, long d, long e, long f, long g, long h) {
+		if (b > 0) { // drawIndexed...baseVertex:baseInstance:
+			draws++;
+			vbufLog.add(new long[] {-1, b, 0});
+		}
 		return 0L;
 	}
 
@@ -185,6 +211,23 @@ final class Objc {
 
 	static long objc_msgSend(long self, long sel, float a, float b, float c) {
 		return 0L;
+	}
+
+	static int cursorHooks;
+
+	/** Lunar's library "loads" after the first grab. */
+	static boolean cursorHook() {
+		return ++cursorHooks > 1;
+	}
+
+	static void setGrabbed(boolean grabbed) {
+	}
+
+	static void mousePos(int[] out) {
+	}
+
+	static boolean threadPriority(int priority) {
+		return true;
 	}
 
 	static String utf8(long nsString) {

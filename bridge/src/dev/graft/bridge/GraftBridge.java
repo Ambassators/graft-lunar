@@ -46,6 +46,16 @@ final class GraftBridge implements ClassFileTransformer {
 
     private final Instrumentation instrumentation;
     private final AtomicBoolean started = new AtomicBoolean();
+    private static volatile boolean graftPresent;
+
+    /**
+     * Whether this game has Graft. Lunar only loads it with Forge, while the agent runs in every launch of the profile.
+     * Graft rewrites the game's classes itself, so its transformer is there before the first of them.
+     */
+    static boolean graftPresent() {
+        return graftPresent;
+    }
+
     /** Graft's {@code forwardLwjgl(String, byte[])}, once Graft is ready. */
     private volatile Method forward;
     private volatile ClassLoader graftLoader;
@@ -102,6 +112,7 @@ final class GraftBridge implements ClassFileTransformer {
             return null;
         }
         if (GRAFT_TRANSFORMER.equals(className) && classBeingRedefined == null) {
+            graftPresent = true;
             if (this.started.compareAndSet(false, true)) {
                 // Graft's transformer is being defined right now, on this
                 // thread. The forwarding needs that class finished, so it runs

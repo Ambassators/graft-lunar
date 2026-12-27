@@ -8,7 +8,7 @@ public final class Mice {
 	private static final ArrayDeque<long[]> queue = new ArrayDeque<long[]>();
 	private static final int[] pos = new int[2];
 	private static int x, y, dx, dy, dwheel;
-	private static boolean grabbed;
+	private static boolean grabbed, cursorHooked;
 	// button, state, x, y, dx, dy, dwheel, nanos
 	private static long[] current = new long[8];
 
@@ -164,11 +164,23 @@ public final class Mice {
 			return;
 		}
 		grabbed = grab;
+		hookCursor();
 		Objc.setGrabbed(grab);
 		Objc.mousePos(pos);
 		x = pos[0] * MGL.pixelScale(); // lunar-retina
 		y = pos[1] * MGL.pixelScale();
 		dx = dy = 0;
+	}
+
+	/** lunar-cursor: see starr/src/graftfast.m. Tried until Lunar's library is there. */
+	private static void hookCursor() {
+		if (!cursorHooked) {
+			try {
+				cursorHooked = Objc.cursorHook();
+			} catch (LinkageError e) { // an older metalbridge.dylib
+				cursorHooked = true;
+			}
+		}
 	}
 
 	public static boolean isGrabbed() {

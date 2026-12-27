@@ -206,7 +206,114 @@ public final class LunarCompatTest {
 		return Objc.view(mbuf(handle).addr, mbuf(handle).len).get(at);
 	}
 
+	private static ByteBuffer quad(float x) {
+		ByteBuffer b = direct(4 * 24);
+		for (int i = 0; i < 4; i++) {
+			b.putFloat(x + (i & 1)).putFloat(i >> 1).putFloat(0f).putFloat(0f).putFloat(0f).putInt(-1);
+		}
+		b.flip();
+		return b;
+	}
+
+	private static final int[] QUAD_FMT = {30, 9, 29, 0, 0}, QUAD_OFF = {0, 20, 12, 0, 0};
+
+	private static void quads(float x) {
+		MGL.submit(7, 4, 24, QUAD_FMT, QUAD_OFF, Objc.address(quad(x)));
+	}
+
+	/** The block of parts bound last (vertex buffer 20), or null. */
+	private static ByteBuffer lastParts() {
+		ByteBuffer b = null;
+		for (long[] e : Objc.vbufLog) {
+			if (e[0] != -1 && e[2] == 20) {
+				b = Objc.view(mbuf(e[0]).addr, mbuf(e[0]).len);
+				b.position((int)e[1]);
+				b = b.slice().order(java.nio.ByteOrder.nativeOrder());
+			}
+		}
+		return b;
+	}
+
+	private static boolean partsReady() {
+		Objc.vbufLog.clear();
+		for (int i = 0; i < 1000 && lastParts() == null; i++) {
+			quads(0);
+			MGL.flushBatch();
+			try {
+				Thread.sleep(5);
+			} catch (InterruptedException e) {
+				return false;
+			}
+		}
+		return lastParts() != null;
+	}
+
+	/** lunar-cpu: quads join the draw before when, and only when, nothing on the encoder has to change in between. */
+	private static void joining() {
+		MGL.flushBatch();
+		check(partsReady(), "the pipeline with vpart gets built");
+		int d = Objc.draws;
+		quads(0);
+		MGL.glPushMatrix();
+		MGL.glTranslatef(1, 2, 3);
+		MGL.glPopMatrix();
+		boolean blend = MGL.glIsEnabled(BLEND);
+		MGL.glEnable(BLEND);
+		MGL.glDisable(BLEND);
+		if (blend) {
+			MGL.glEnable(BLEND);
+		}
+		MGL.glColor4f(0.5f, 1, 1, 1); // these vertices have their own color
+		quads(1);
+		MGL.flushBatch();
+		eq(Objc.draws, d + 1, "state set and set back in between: one draw");
+		// another matrix, or another current value the vertices do not have: a part of its own in the same draw
+		Objc.vbufLog.clear();
+		MGL.glLoadIdentity();
+		quads(2);
+		quads(2);
+		MGL.glTranslatef(1, 0, 0);
+		quads(3);
+		MGL.flushBatch();
+		eq(Objc.draws, d + 2, "another matrix: one draw");
+		ByteBuffer part = lastParts();
+		check(part.getShort(0) == 0 && part.getShort(2) == 0 && part.getShort(4) == 1, "the part of each quad");
+		check(part.getFloat(1024 + 64 + 48) == 0f && part.getFloat(1024 + 176 + 64 + 48) == 1f, "each part has its matrix");
+		quads(2);
+		MGL.glEnable(0xB50);
+		quads(3);
+		MGL.flushBatch();
+		eq(Objc.draws, d + 4, "lighting switched on: two draws");
+		MGL.glDisable(0xB50);
+		// a small vertex buffer draw joins too, and later changes of the buffer do not reach it
+		int vbo = MGL.glGenBuffers();
+		MGL.glBindBuffer(0x8892, vbo);
+		MGL.glBufferData(0x8892, quad(4), 0x88E4);
+		MGL.glVertexPointer(3, 0x1406, 24, 0L);
+		MGL.glTexCoordPointer(2, 0x1406, 24, 12L);
+		MGL.glColorPointer(4, 0x1401, 24, 20L);
+		MGL.glEnableClientState(0x8074);
+		MGL.glEnableClientState(0x8078);
+		MGL.glEnableClientState(0x8076);
+		quads(5);
+		int bufs = Objc.bufs.size();
+		MGL.glDrawArrays(7, 0, 4);
+		MGL.glBufferSubData(0x8892, 0L, quad(9));
+		MGL.glDrawArrays(7, 0, 4);
+		MGL.flushBatch();
+		eq(Objc.draws, d + 5, "submit and two buffer draws in one");
+		eq(Objc.bufs.size(), bufs, "no copy of the buffer for the update between them");
+		MGL.glDisableClientState(0x8078);
+		MGL.glDisableClientState(0x8076);
+		MGL.glDisableClientState(0x8074);
+		MGL.glBindBuffer(0x8892, 0);
+		MGL.glDeleteBuffers(vbo);
+		MGL.glColor4f(1, 1, 1, 1);
+		MGL.glLoadIdentity();
+	}
+
 	private static void buffers() {
+		MGL.copyMax = 0; // draws that read the buffer object itself (as larger draws do)
 		int vbo = MGL.glGenBuffers(), ebo = MGL.glGenBuffers();
 		eq(MGL.glGetInteger(0x8894), 0, "GL_ARRAY_BUFFER_BINDING starts 0");
 		MGL.glBindBuffer(0x8892, vbo);
@@ -291,7 +398,7 @@ public final class LunarCompatTest {
 		eq(Objc.bufs.size(), count, "append after a draw writes in place");
 		Objc.vbufLog.clear();
 		MGL.glDrawArrays(4, 3, 3);
-		check(lastPositionBuffer() == s1 && Objc.view(mbuf(s1).addr, 72).asFloatBuffer().get(9) == 11f, "second draw reads the same buffer");
+		check((lastPositionBuffer() == s1 || lastPositionBuffer() == 0) && Objc.view(mbuf(s1).addr, 72).asFloatBuffer().get(9) == 11f, "second draw reads the same buffer"); // (0: still bound, reached by the first vertex number)
 		tri.put(0, 21f);
 		MGL.glBufferSubData(0x8892, 60L, (FloatBuffer)tri.duplicate().limit(3)); // overlaps the second draw's bytes 36..72
 		eq(Objc.bufs.size(), count + 1, "overlapping update copies");
@@ -316,7 +423,7 @@ public final class LunarCompatTest {
 	private static Objc.MTex boundTex(int id) throws Exception {
 		java.lang.reflect.Field tf = MGL.class.getDeclaredField("textures");
 		tf.setAccessible(true);
-		Object t = ((java.util.HashMap<?, ?>)tf.get(null)).get(id);
+		Object t = ((MGL.IntMap<?>)tf.get(null)).get(id);
 		java.lang.reflect.Field mf = t.getClass().getDeclaredField("mtl");
 		mf.setAccessible(true);
 		return Objc.texs.get(mf.getLong(t));
@@ -594,16 +701,287 @@ public final class LunarCompatTest {
 		eq(Programs.glGetShader(sh, 0x8B4F), 0x8B31, "shader OBJECT_TYPE");
 		eq(ib.position(), 1, "position unchanged");
 		check(Mice.hasWheel(), "Mouse.hasWheel");
+		Win.created = true;
+		Mice.setGrabbed(true);
+		eq(Objc.cursorHooks, 1, "cursor hook tried at the first grab");
+		Mice.setGrabbed(false);
+		Mice.setGrabbed(true);
+		Mice.setGrabbed(false);
+		eq(Objc.cursorHooks, 2, "cursor hook tried until Lunar's library is there, not after");
+		Win.created = false;
+	}
+
+	private static java.lang.reflect.Field field(String name) throws Exception {
+		java.lang.reflect.Field f = MGL.class.getDeclaredField(name);
+		f.setAccessible(true);
+		return f;
+	}
+
+	/** Values of the logged calls of this selector, in order; only from the given thread (null = any). */
+	private static java.util.List<Long> logged(String selector, String thread) {
+		java.util.List<Long> out = new java.util.ArrayList<Long>();
+		synchronized (Objc.presentLog) {
+			for (String line : Objc.presentLog) {
+				String who = line.substring(line.indexOf(' ') + 1, line.lastIndexOf(' '));
+				if (line.startsWith(selector + ' ') && (thread == null || thread.equals(who))) {
+					out.add(Long.parseLong(line.substring(line.lastIndexOf(' ') + 1)));
+				}
+			}
+		}
+		return out;
+	}
+
+	private static void waitFor(java.util.function.BooleanSupplier done) throws Exception {
+		long end = System.nanoTime() + 2000000000L;
+		while (!done.getAsBoolean() && System.nanoTime() < end) {
+			Thread.sleep(1);
+		}
+	}
+
+	/** lunar-async: the render thread never waits for a drawable, the newest frame is shown, no frame twice or out of order. */
+	private static void asyncPresent() throws Exception {
+		final String render = Thread.currentThread().getName(), own = "Graft present";
+		MGL.setVSync(false);
+		MGL.setLayer(0x99990L);
+		for (int mode = 0; mode < 2; mode++) {
+			MGL.blendOn = mode == 1;
+			Objc.presentLog.clear();
+			Objc.drawableGate = new java.util.concurrent.CountDownLatch(1); // the display holds every drawable
+			MGL.ftReplaced = 0;
+			long from = System.nanoTime();
+			while (logged("encodeSignalEvent:value:", null).size() < 5 && System.nanoTime() - from < 2000000000L) {
+				MGL.present();
+				Thread.sleep(2);
+			}
+			java.util.List<Long> made = logged("encodeSignalEvent:value:", render);
+			check(made.size() == 5 && MGL.ftReplaced == 4, "blocked display: the game goes on, older frames are replaced, blend " + mode + " (" + made.size() + ", " + MGL.ftReplaced + ")");
+			waitFor(() -> logged("nextDrawable", own).size() == 1);
+			check(logged("nextDrawable", own).size() == 1 && logged("nextDrawable", render).isEmpty() && logged("presentDrawable:", null).isEmpty(),
+				"only the present thread waits for a drawable");
+			Objc.drawableGate.countDown();
+			Objc.drawableGate = null;
+			waitFor(() -> logged("presentDrawable:", own).size() == 1);
+			Thread.sleep(20);
+			eq(logged("presentDrawable:", own).size(), 1, "one present once a drawable is free");
+			eq(logged("encodeWaitForEvent:value:", own).get(0), made.get(4), "it is the newest frame, after its GPU work");
+			for (int i = 0; i < 60; i++) {
+				MGL.present();
+				Thread.sleep(2);
+			}
+			waitFor(() -> logged("presentDrawable:", own).size() + MGL.ftReplaced == logged("encodeSignalEvent:value:", render).size());
+			java.util.List<Long> shown = logged("encodeWaitForEvent:value:", own);
+			made = logged("encodeSignalEvent:value:", render);
+			boolean rising = true;
+			for (int i = 1; i < shown.size(); i++) {
+				rising &= shown.get(i) > shown.get(i - 1);
+			}
+			check(rising && shown.size() >= 4 && shown.size() + MGL.ftReplaced == made.size(), "every frame shown once, in order (" + shown.size() + " of " + made.size() + ")");
+			check(logged("nextDrawable", render).isEmpty() && logged("presentDrawable:", render).isEmpty(), "no present on the render thread");
+		}
+		// a slot that waits to be shown or is being read is never handed out for drawing
+		waitFor(() -> MGL.apReady < 0 && MGL.apReading < 0);
+		for (int r = -1; r < 3; r++) {
+			for (int g = -1; g < 3; g++) {
+				MGL.apReading = g; // before apReady: the present thread is asleep until notified
+				MGL.apReady = r;
+				int f = MGL.apFree();
+				check(f != r && f != g, "free slot " + f + " with ready " + r + ", read " + g);
+			}
+		}
+		MGL.apReady = MGL.apReading = -1;
+		// another window size: new textures, still shown
+		Win.width = 80;
+		Objc.presentLog.clear();
+		for (int i = 0; i < 30; i++) {
+			MGL.present();
+			Thread.sleep(2);
+		}
+		waitFor(() -> !logged("presentDrawable:", own).isEmpty());
+		boolean size = true;
+		for (long t : (long[])field("apTex").get(null)) {
+			size &= t == 0L || Objc.texs.get(t).w == 80;
+		}
+		check(size && !logged("presentDrawable:", own).isEmpty() && !MGL.apFailed, "resize");
+		// no drawable (window not on screen): the frame stays ready and is shown later
+		Objc.noDrawable = true;
+		Objc.presentLog.clear();
+		while (logged("encodeSignalEvent:value:", null).isEmpty()) {
+			MGL.present();
+			Thread.sleep(2);
+		}
+		waitFor(() -> logged("nextDrawable", own).size() > 2);
+		check(logged("presentDrawable:", null).isEmpty() && MGL.apReady >= 0, "no drawable, nothing presented, frame kept");
+		Objc.noDrawable = false;
+		waitFor(() -> logged("presentDrawable:", own).size() == 1);
+		eq(logged("presentDrawable:", own).size(), 1, "shown when a drawable comes");
+		// off: as before, on the render thread
+		MGL.paceAsync = false;
+		Thread.sleep(20);
+		Objc.presentLog.clear();
+		for (int i = 0; i < 30; i++) {
+			MGL.present();
+			Thread.sleep(2);
+		}
+		check(logged("presentDrawable:", render).size() >= 2 && logged("nextDrawable", own).isEmpty() && logged("encodeSignalEvent:value:", null).isEmpty(),
+			"asyncPresent=false presents on the render thread");
+		MGL.paceAsync = true;
+		MGL.blendOn = false;
+		Win.width = 64;
+		MGL.setVSync(true);
+		Objc.presentLog.clear();
+		MGL.present();
+		check(logged("presentDrawable:", render).size() == 1, "vsync presents on the render thread");
+	}
+
+	private static int pick(int k, long workNs, long gpuNs) throws Exception {
+		MGL.gridReset();
+		MGL.gridMode = 1;
+		field("gridK").setInt(null, k);
+		field("gridUp").setInt(null, 100000); // the wait before a step up is over
+		java.util.Arrays.fill((long[])field("gridBusy").get(null), workNs);
+		java.util.Arrays.fill((long[])field("gridIdle").get(null), 0L);
+		field("gpuRun").setLong(null, gpuNs);
+		java.lang.reflect.Method m = MGL.class.getDeclaredMethod("gridPick", long.class);
+		m.setAccessible(true);
+		return (Integer)m.invoke(null, 8333333L);
+	}
+
+	private static int pickLimited(int fps, int k) throws Exception {
+		java.lang.reflect.Field frame = field("paceLimitFrame"), limit = field("paceLimitFps");
+		frame.setInt(null, field("frameNumber").getInt(null) - 1);
+		limit.setInt(null, fps);
+		int picked = pick(k, 500000L, 500000L);
+		frame.setInt(null, -1);
+		limit.setInt(null, 0);
+		return picked;
+	}
+
+	/** lunar-unseen: a frame that is not shown is thrown away once the next one clears its picture, and drawn when anything needs it. */
+	private static void unseen() throws Exception {
+		MGL.setVSync(false);
+		field("paceSync").setInt(null, 1);
+		field("paceVsync").setLong(null, 1L);
+		field("skipNow").setBoolean(null, true);
+		eq(pick(0, 3000000L, 4500000L), 2, "unseen frames not drawn: the GPU's time counts once a refresh");
+		eq(pick(0, 3000000L, 8200000L), 0, "unseen frames not drawn: a frame has to fit a refresh");
+		eq(pick(0, 4500000L, 1000000L), 0, "unseen frames not drawn: too much work for two still runs free");
+		field("skipNow").setBoolean(null, false);
+		MGL.gridReset();
+		MGL.gridMode = 0;
+		MGL.lateOn = MGL.blendOn = false;
+		MGL.paceAsync = true;
+		MGL.setVSync(false);
+		int tex = MGL.glGenTextures(), other = MGL.glGenTextures(), fb = MGL.glGenFramebuffers();
+		for (int t : new int[] {other, tex}) {
+			MGL.glBindTexture(0xDE1, t);
+			MGL.glTexImage2D(0xDE1, 0, 0x8058, 64, 64, 0, 0x80E1, 0x8367, (java.nio.IntBuffer)null);
+		}
+		MGL.glBindFramebuffer(0x8D40, fb);
+		MGL.glFramebufferTexture2D(0x8D40, 0x8CE0, 0xDE1, tex, 0);
+		// what the next frame does first: 0 clears it, 1 draws on it, 2 copies from it and then clears it
+		for (int first = 0; first < 3; first++) {
+			for (int i = 0; i < 4; i++) {
+				picture(fb, true, i == 3); // shown; the one after it knows that it may be held back
+			}
+			picture(fb, true, false);
+			int gone = MGL.ftUnseen, sent = MGL.ftUnseenSent;
+			if (first == 2) {
+				MGL.glBindTexture(0xDE1, other);
+				MGL.glCopyTexSubImage2D(0xDE1, 0, 0, 0, 0, 0, 64, 64);
+			}
+			picture(fb, first != 1, true);
+			eq(MGL.ftUnseen - gone, first == 0 ? 1 : 0, "unseen frame thrown away, case " + first);
+			eq(MGL.ftUnseenSent - sent, first == 0 ? 0 : 1, "unseen frame drawn after all, case " + first);
+		}
+		MGL.skipOn = false;
+		picture(fb, true, true);
+		int gone = MGL.ftUnseen, sent = MGL.ftUnseenSent;
+		for (int i = 0; i < 5; i++) {
+			picture(fb, true, false);
+		}
+		check(MGL.ftUnseen == gone && MGL.ftUnseenSent == sent, "skipUnseen=false: every frame is drawn");
+		MGL.skipOn = true;
+		MGL.glBindFramebuffer(0x8D40, 0);
+	}
+
+	private static void picture(int fb, boolean clear, boolean show) throws Exception {
+		MGL.glBindFramebuffer(0x8D40, fb);
+		if (clear) {
+			MGL.glClear(0x4100);
+		}
+		MGL.glDisable(0xDE1);
+		MGL.glBegin(7);
+		for (int i = 0; i < 4; i++) {
+			MGL.glVertex3f(i & 1, i >> 1, 0);
+		}
+		MGL.glEnd();
+		field("paceSync").setInt(null, -1);
+		field("presentDueAt").setLong(null, show ? 0L : Long.MAX_VALUE);
+		field("presentIntervalReadAt").setLong(null, System.nanoTime());
+		MGL.present();
+	}
+
+	/** lunar-pace: the trial from one to two frames per refresh allows for the core clocking down at one. */
+	private static void gridTrial() throws Exception {
+		MGL.setVSync(false);
+		field("paceSync").setInt(null, 1);
+		field("paceVsync").setLong(null, 1L);
+		field("gridFront").setBoolean(null, true);
+		eq(pick(1, 3000000L, 3000000L), 0, "async presents: never held at one per refresh");
+		eq(pick(0, 3000000L, 3000000L), 2, "async presents: joins at two when it fits");
+		eq(pick(0, 4500000L, 3000000L), 0, "async presents: too much work for two runs free");
+		eq(pick(0, 3000000L, 4500000L), 0, "async presents: too long on the GPU for two runs free");
+		MGL.gridReset();
+		field("gridK").setInt(null, 2);
+		field("gridWin").setInt(null, 64);
+		field("gridWinAll").setInt(null, 64);
+		java.lang.reflect.Method step = MGL.class.getDeclaredMethod("gridPick", long.class);
+		step.setAccessible(true);
+		eq((Integer)step.invoke(null, 8333333L), 0, "async presents: the step down from two runs free");
+		eq(pickLimited(240, 2), 2, "a limit of 240 at 120 Hz: two per refresh");
+		eq(pickLimited(255, 2), 2, "a limit of 255 at 120 Hz: two per refresh");
+		eq(pickLimited(300, 2), 0, "a limit of 300 at 120 Hz: the ordinary limiter, not 240");
+		eq(pickLimited(480, 4), 0, "a limit of 480 at 120 Hz: the ordinary limiter");
+		eq(pickLimited(995, 0), 0, "a limit of 995 at 120 Hz: the ordinary limiter");
+		int max = MGL.gridMax;
+		MGL.gridMax = 1;
+		eq(pick(1, 3000000L, 3000000L), 1, "frameGridMax=1 stays at one per refresh");
+		MGL.gridMax = max;
+		MGL.paceAsync = false;
+		eq(pick(1, 3000000L, 5500000L), 2, "3 ms of work at one per refresh: try two");
+		eq(pick(1, 4500000L, 5500000L), 2, "4.5 ms read at one per refresh: try two");
+		eq(pick(1, 6500000L, 5500000L), 1, "6.5 ms: stay at one");
+		MGL.paceAsync = true;
+		eq(pick(2, 2700000L, 1000000L), 2, "above one per refresh the work counts in full");
+		// lunar-late
+		MGL.lateOn = true;
+		eq(pick(0, 3000000L, 3000000L), 1, "late drawing: one per refresh");
+		eq(pick(3, 500000L, 500000L), 1, "late drawing goes before the grid's own number");
+		eq(pick(1, 7800000L, 3000000L), 1, "late drawing: held while a frame fits");
+		eq(pick(1, 8200000L, 3000000L), 0, "late drawing: too much work for a refresh runs free");
+		eq(pick(1, 3000000L, 8200000L), 0, "late drawing: too long on the GPU runs free");
+		eq(pickLimited(120, 0), 1, "late drawing with a limit of 120 at 120 Hz");
+		eq(pickLimited(300, 0), 1, "late drawing with a limit of 300 at 120 Hz");
+		eq(pickLimited(60, 1), 0, "late drawing: a limit of 60 at 120 Hz keeps the ordinary limiter");
+		MGL.lateOn = false;
+		MGL.gridReset();
+		field("paceSync").setInt(null, -1);
+		MGL.setVSync(true);
 	}
 
 	public static void main(String[] args) throws Exception {
 		isEnabled();
 		getters();
 		buffers();
+		MGL.copyMax = 4096;
+		joining();
 		redTextures();
 		pixelStore();
 		readPixels();
 		programsAndMouse();
+		asyncPresent();
+		gridTrial();
+		unseen();
 		System.out.println(checks + " checks, " + failures + " failures");
 		System.exit(failures == 0 ? 0 : 1);
 	}

@@ -2,8 +2,11 @@ package dev.graft.legacy;
 
 /** TEST MOCK of dev.graft.legacy.Win (never packaged): a 64x48 "window", no AppKit. */
 public final class Win {
+	static int width = 64;
+	static boolean created;
+
 	public static int getWidth() {
-		return 64;
+		return width;
 	}
 
 	public static int getHeight() {
@@ -11,7 +14,7 @@ public final class Win {
 	}
 
 	public static boolean isCreated() {
-		return false;
+		return created;
 	}
 
 	static void pump() {

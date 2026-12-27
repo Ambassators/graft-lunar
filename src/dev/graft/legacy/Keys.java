@@ -9,6 +9,14 @@ public final class Keys {
 	private static final boolean[] down = new boolean[256];
 	private static final ArrayDeque<long[]> queue = new ArrayDeque<long[]>();
 	private static boolean repeat;
+	private static boolean freecamPress;
+
+	// Retain a short tap even when both native events arrive in one tick.
+	static boolean takeFreecamPress() {
+		boolean pressed = freecamPress;
+		freecamPress = false;
+		return pressed;
+	}
 	private static long[] current = new long[5];
 
 	static void event(int key, boolean state, char ch, boolean isRepeat) {
@@ -35,6 +43,9 @@ public final class Keys {
 		}
 		if (group >= 0 && down[k] == state) {
 			return; // lunar-compat: nothing changed for this modifier key
+		}
+		if (key == Keyboard.KEY_J && state && !down[k] && !isRepeat) {
+			freecamPress = true;
 		}
 		down[k] = state;
 		queue.add(new long[] {key, state ? 1 : 0, ch, isRepeat ? 1 : 0, System.nanoTime()});
@@ -105,6 +116,7 @@ public final class Keys {
 	}
 
 	static void focusLost() {
+		freecamPress = false;
 		// AppKit can send the key-up to the next window. Keep the event stream and polling in sync.
 		for (int k = 0; k < down.length; k++) {
 			release(k);

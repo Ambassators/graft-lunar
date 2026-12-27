@@ -32,7 +32,10 @@ public final class BridgeAgent {
             }
             GraftBridge.install(instrumentation);
             FmlHandshakeFix.install(instrumentation);
+            RenderFixes.install(instrumentation);
             StallProfiler.install(instrumentation);
+            FreezeWatch.install(instrumentation);
+            DebugMods.install(instrumentation);
         }
         catch (Throwable error) {
             // An agent that throws from premain aborts JVM startup; never do that.

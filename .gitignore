@@ -7,6 +7,7 @@
 
 /native/build/
 /natives/metalbridge.dylib
+/natives/graftfast-*.dylib
 
 /bridge/build/
 /bridge/.gradle/

@@ -3,6 +3,9 @@ package dev.graft.bridge;
 import java.io.File;
 import java.io.PrintWriter;
 import java.lang.instrument.Instrumentation;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -12,6 +15,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.LockSupport;
@@ -21,15 +25,16 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p>The game's JVM refuses external profilers (no attach mechanism), so this runs inside it. It does nothing
  * until {@code /tmp/graft-trace/profile} appears (content: seconds to record, default 30, at most 120). It then
- * takes the "Client thread" stack every 2 ms together with Graft's frame counter, groups the samples by frame,
- * and writes {@code /tmp/graft-trace/profile-<n>.txt}: what the frames longer than 25 ms were doing, next to
- * what ordinary frames were doing. Diagnostics only; nothing in the game depends on it.
+ * takes the "Client thread" stack every millisecond together with Graft's frame counter, groups the samples by frame,
+ * and writes {@code /tmp/graft-trace/profile-<n>.txt}: each slow frame (at least 8 ms and two and a half times the
+ * usual one) with what it waited for or was doing, then what the slow and the ordinary frames did as a whole.
+ * A frame's time that is neither garbage collection nor processor time of the thread is time it had to wait. Diagnostics only; nothing in the game depends on it.
  */
 final class StallProfiler implements Runnable {
     private static final File DIRECTORY = new File("/tmp/graft-trace");
     private static final File TRIGGER = new File(DIRECTORY, "profile");
-    private static final long INTERVAL_NANOS = 2_000_000L;
-    private static final long LONG_FRAME_NANOS = 25_000_000L;
+    private static final long INTERVAL_NANOS = 1_000_000L;
+    private static final long LONG_FRAME_NANOS = 8_000_000L; // at least;
     private static final int MAX_DEPTH = 60;
 
     private final Instrumentation instrumentation;
@@ -79,12 +84,16 @@ final class StallProfiler implements Runnable {
         final long time;
         final Thread.State state;
         final StackTraceElement[] stack;
+        final long cpu; // processor time of the thread so far, ns
+        final long gc; // time in collections so far, ms
 
-        Sample(int frame, long time, Thread.State state, StackTraceElement[] stack) {
+        Sample(int frame, long time, Thread.State state, StackTraceElement[] stack, long cpu, long gc) {
             this.frame = frame;
             this.time = time;
             this.state = state;
             this.stack = stack;
+            this.cpu = cpu;
+            this.gc = gc;
         }
     }
 
@@ -99,18 +108,7 @@ final class StallProfiler implements Runnable {
             AgentLog.log("profiler: no thread named Client thread");
             return;
         }
-        Field frameNumber = null;
-        for (Class<?> loaded : this.instrumentation.getAllLoadedClasses()) {
-            if ("dev.graft.legacy.MGL".equals(loaded.getName())) {
-                try {
-                    frameNumber = loaded.getDeclaredField("frameNumber");
-                    frameNumber.setAccessible(true);
-                }
-                catch (Throwable missing) {
-                    frameNumber = null;
-                }
-            }
-        }
+        Field frameNumber = FrameCounter.find(this.instrumentation);
         if (frameNumber == null) {
             AgentLog.log("profiler: Graft's frame counter is not available");
             return;
@@ -119,10 +117,16 @@ final class StallProfiler implements Runnable {
         long start = System.nanoTime();
         long end = start + seconds * 1_000_000_000L;
         long next = start;
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        List<GarbageCollectorMXBean> collectors = ManagementFactory.getGarbageCollectorMXBeans();
         while (System.nanoTime() < end) {
             int frame = frameNumber.getInt(null);
             StackTraceElement[] stack = client.getStackTrace();
-            samples.add(new Sample(frame, System.nanoTime(), client.getState(), stack));
+            long gc = 0L;
+            for (int i = 0; i < collectors.size(); i++) {
+                gc += Math.max(0L, collectors.get(i).getCollectionTime());
+            }
+            samples.add(new Sample(frame, System.nanoTime(), client.getState(), stack, threads.getThreadCpuTime(client.getId()), gc));
             next += INTERVAL_NANOS;
             long wait = next - System.nanoTime();
             if (wait > 0L) {
@@ -145,15 +149,24 @@ final class StallProfiler implements Runnable {
                 from = i;
             }
         }
+        long[] spans = new long[Math.max(1, ranges.size() - 1)];
+        for (int r = 0; r + 1 < ranges.size(); r++) {
+            spans[r] = samples.get(ranges.get(r + 1)[0]).time - samples.get(ranges.get(r)[0]).time;
+        }
+        long[] sorted = spans.clone();
+        Arrays.sort(sorted);
+        final long limit = Math.max(LONG_FRAME_NANOS, sorted[sorted.length / 2] * 5L / 2L);
+        List<long[]> worst = new ArrayList<long[]>(); // {range, span}
         List<Sample> slow = new ArrayList<Sample>();
         List<Sample> normal = new ArrayList<Sample>();
         int slowFrames = 0;
         long slowNanos = 0L;
         for (int r = 0; r + 1 < ranges.size(); r++) {
             int[] range = ranges.get(r);
-            long span = samples.get(ranges.get(r + 1)[0]).time - samples.get(range[0]).time;
-            List<Sample> target = span >= LONG_FRAME_NANOS ? slow : normal;
-            if (span >= LONG_FRAME_NANOS) {
+            long span = spans[r];
+            List<Sample> target = span >= limit ? slow : normal;
+            if (span >= limit) {
+                worst.add(new long[] {r, span});
                 slowFrames++;
                 slowNanos += span;
             }
@@ -162,15 +175,67 @@ final class StallProfiler implements Runnable {
         DIRECTORY.mkdirs();
         File output = new File(DIRECTORY, "profile-" + (this.reports++) + ".txt");
         try (PrintWriter out = new PrintWriter(output, "UTF-8")) {
-            out.printf("render thread profile: %d samples in %d s, %d frames seen, %d frames of 25 ms or more (%.1f ms average, %.0f%% of the time)%n",
-                    samples.size(), seconds, ranges.size(), slowFrames,
+            out.printf("render thread profile: %d samples in %d s, %d frames seen, usual frame %.1f ms, %d frames of %.1f ms or more (%.1f ms average, %.0f%% of the time)%n",
+                    samples.size(), seconds, ranges.size(), sorted[sorted.length / 2] / 1e6, slowFrames, limit / 1e6,
                     slowFrames == 0 ? 0.0 : slowNanos / 1e6 / slowFrames, slowNanos / 1e7 / seconds);
             out.println();
-            section(out, "LONG FRAMES (25 ms or more)", slow, 45, 14);
+            Collections.sort(worst, new Comparator<long[]>() {
+                @Override
+                public int compare(long[] a, long[] b) {
+                    return Long.compare(b[1], a[1]);
+                }
+            });
+            out.println("==== EACH SLOW FRAME, longest first (at most 60)");
+            out.println("      at s  frame ms    cpu ms     gc ms  what most of its samples have in common");
+            for (int i = 0; i < worst.size() && i < 60; i++) {
+                int r = (int)worst.get(i)[0];
+                int[] range = ranges.get(r);
+                Sample first = samples.get(range[0]);
+                Sample after = samples.get(ranges.get(r + 1)[0]);
+                out.printf("%10.2f%10.1f%10.1f%10d  %s%n", (first.time - samples.get(0).time) / 1e9, worst.get(i)[1] / 1e6,
+                        (after.cpu - first.cpu) / 1e6, after.gc - first.gc, cause(samples.subList(range[0], range[1])));
+            }
+            out.println();
+            section(out, "SLOW FRAMES", slow, 45, 14);
             out.println();
             section(out, "ORDINARY FRAMES", normal, 20, 6);
         }
         AgentLog.log("profiler: wrote " + output);
+    }
+
+    /** The innermost methods that at least half of these samples are in, from the inside out. */
+    private static String cause(List<Sample> samples) {
+        Map<String, Integer> counts = new HashMap<String, Integer>();
+        StackTraceElement[] deepest = new StackTraceElement[0];
+        for (Sample sample : samples) {
+            Set<String> seen = new HashSet<String>();
+            for (StackTraceElement element : sample.stack) {
+                if (seen.add(name(element))) {
+                    add(counts, name(element));
+                }
+            }
+        }
+        int best = -1;
+        for (Sample sample : samples) { // the stack that goes deepest within what is shared
+            int shared = 0;
+            for (StackTraceElement element : sample.stack) {
+                if (counts.get(name(element)) * 2 >= samples.size()) {
+                    shared++;
+                }
+            }
+            if (shared > best) {
+                best = shared;
+                deepest = sample.stack;
+            }
+        }
+        StringBuilder text = new StringBuilder();
+        int named = 0;
+        for (StackTraceElement element : deepest) {
+            if (counts.get(name(element)) * 2 >= samples.size() && named < 7) {
+                text.append(named++ == 0 ? "" : " < ").append(name(element));
+            }
+        }
+        return named == 0 ? "(nothing in common)" : text.toString();
     }
 
     private static void section(PrintWriter out, String title, List<Sample> samples, int methods, int stacks) {

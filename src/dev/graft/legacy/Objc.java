@@ -6,7 +6,7 @@ import java.nio.ByteOrder;
 import java.util.Map;
 
 /**
- * JNI bridge to metalbridge.dylib (native/graft.m, universal arm64 + x86_64): Objective-C sends, Metal
+ * JNI bridge to metalbridge.dylib (starr/src/graft.m, universal arm64 + x86_64): Objective-C sends, Metal
  * calls that take structs, raw memory, and the window/input that replace LWJGL's Display.
  */
 final class Objc {
@@ -51,6 +51,9 @@ final class Objc {
 
 	static native String utf8(long nsString);
 
+	/** lunar-prio: fixed priority for the calling thread (0 = back to the default). False = refused. */
+	static native boolean threadPriority(int priority);
+
 	// ---- memory
 
 	static native long address(Buffer directBuffer);
@@ -80,6 +83,14 @@ final class Objc {
 	static native void texToBuf(long blit, long tex, long level, long x, long y, long w, long h, long buf, long off, long bytesPerRow, long bytesPerImage);
 
 	static native void texToTex(long blit, long src, long x, long y, long w, long h, long dst, long level, long dx, long dy);
+
+	/**
+	 * lunar-terrain: draws n chunk layers (quads) in one call: copies their camera-relative offsets to offsDst, then per chunk a
+	 * vertex buffer bind at index 1 where it changes and one indexed draw with baseInstance = its number. bufs: MTLBuffer or
+	 * ChunkArena block; offsetBinds = start of the block as a bind offset instead of baseVertex (gl_VertexID stays the same).
+	 */
+	static native void drawChunks(long encoder, long[] bufs, int[] counts, float[] offs, int n, long offsDst, long[] arenas, long quadIndices,
+		int stride, boolean offsetBinds);
 
 	// ---- shaders
 
@@ -124,6 +135,9 @@ final class Objc {
 	static native void setCursorPosition(int x, int y);
 
 	static native void setGrabbed(boolean grabbed);
+
+	/** lunar-cursor: keeps Lunar's web UI from swallowing the window's cursor calls. False = its library is not loaded yet. */
+	static native boolean cursorHook();
 
 	static native boolean mouseInside();
 
