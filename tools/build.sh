@@ -17,7 +17,12 @@ javac --release 8 -g -parameters -cp "$cp:$stage/stubs" -d "$stage/classes" src/
 jar=graft-1.8.9-1.1.1-lunar.jar
 cp graft-1.8.9-1.1.1.orig.jar "$stage/$jar"
 zip -q -d "$stage/$jar" natives/libgraft.dylib
+JH="${JAVA_HOME:-$(/usr/libexec/java_home)}"
+mkdir -p "$stage/natives"
+clang -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -O2 -fobjc-arc -dynamiclib -install_name @rpath/graftbeat.dylib \
+    -I"$JH/include" -I"$JH/include/darwin" -framework Foundation -framework IOKit -framework Metal native/graftbeat.m -o "$stage/natives/graftbeat.dylib"
 zip -X -q "$stage/$jar" natives/metalbridge.dylib
+(cd "$stage" && zip -X -q "$jar" natives/graftbeat.dylib)
 (cd src && zip -X -q "$stage/$jar" assets/graft/fixed.metal assets/graft/glass.metal)
 (cd "$stage/classes" && zip -X -q "../$jar" dev/graft/legacy/*.class)
 mv "$stage/$jar" "$jar"

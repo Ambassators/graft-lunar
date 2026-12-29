@@ -17,6 +17,10 @@ public final class Win {
 		return created;
 	}
 
+	public static boolean isActive() {
+		return true;
+	}
+
 	static void pump() {
 	}
 

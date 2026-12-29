@@ -86,6 +86,19 @@ final class Objc {
 		if (s == null) {
 			throw new IllegalStateException("unknown selector " + sel);
 		}
+		if (Sim.on) {
+			switch (s) {
+				case "nextDrawable": presentLog.add(s + ' ' + Thread.currentThread().getName() + " 0"); return Sim.nextDrawable();
+				case "retain": Sim.retain(self, 1); return self;
+				case "release": case "autorelease": Sim.retain(self, -1); break;
+				case "presentDrawable:": Sim.present(a); break;
+				case "maximumFramesPerSecond": return 120L;
+				case "respondsToSelector:": return 1L;
+				case "styleMask": return 1L << 14;
+				case "valueForKey:": case "stringValue": return s.equals("stringValue") ? self : a;
+				default:
+			}
+		}
 		switch (s) {
 			case "nextDrawable": {
 				presentLog.add(s + ' ' + Thread.currentThread().getName() + " 0");
@@ -231,6 +244,9 @@ final class Objc {
 	}
 
 	static String utf8(long nsString) {
+		if (Sim.on && Sim.strings.containsKey(nsString)) {
+			return Sim.number(nsString);
+		}
 		return "MockDevice";
 	}
 
@@ -335,7 +351,9 @@ final class Objc {
 	}
 
 	static long nsString(String s) {
-		return handle();
+		long h = handle();
+		Sim.strings.put(h, s);
+		return h;
 	}
 
 	static String string(long nsString) {

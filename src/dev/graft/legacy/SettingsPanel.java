@@ -17,7 +17,7 @@ final class SettingsPanel {
 	private static final String[] TABS = {"Picture", "Pacing", "Advanced"};
 	private static final Option[][] PAGES = {
 		{Option.RENDER_SCALE, Option.RETINA, Option.BLEND},
-		{Option.SKIP, Option.LATE, Option.GRID, Option.GRID_MAX, Option.DISPLAY_SYNC},
+		{Option.LOW_LATENCY, Option.LOW_LATENCY_BATTERY, Option.SKIP, Option.LATE, Option.GRID, Option.GRID_MAX, Option.DISPLAY_SYNC},
 		{Option.LOCK, Option.ASYNC, Option.GPU_PACING, Option.PRIORITY},
 	};
 
@@ -62,6 +62,8 @@ final class SettingsPanel {
 					case GRID_MAX: a = "tortoise.fill"; b = "hare.fill"; break;
 					case RETINA: a = "sparkles"; break;
 					case BLEND: a = "square.3.layers.3d"; break;
+					case LOW_LATENCY: a = "cursorarrow.motionlines"; break;
+					case LOW_LATENCY_BATTERY: a = "battery.100"; break;
 					case SKIP: a = "eye.slash.fill"; break;
 					case LATE: a = "timer"; break;
 					case DISPLAY_SYNC: a = "display"; break;

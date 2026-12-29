@@ -33,6 +33,10 @@ public final class SettingsScreen extends GuiScreen {
 			"false", "true"),
 		GRID("frameGrid", "Frame Pacing", "Spaces frames evenly over each refresh. Auto finds how many fit, Off leaves them uneven.",
 			"off", "auto", "2", "3", "4", "5", "6", "7", "8"),
+		LOW_LATENCY("vsyncBeat", "Low Latency", "With VSync: starts each frame as late as it can, so the mouse shows sooner. Uses more CPU.",
+			"false", "true"),
+		LOW_LATENCY_BATTERY("vsyncBeatBattery", "Latency on Battery", "Keeps Low Latency on while the computer runs on its battery.",
+			"false", "true"),
 		SKIP("skipUnseen", "Skip Unseen", "The GPU leaves out frames your display has no time to show. Needs Present Thread.",
 			"false", "true"),
 		LATE("lateDraw", "Draw Late", "One frame per refresh, started as late as it can. Least work for the GPU. FPS reads your refresh rate.",
@@ -77,6 +81,10 @@ public final class SettingsScreen extends GuiScreen {
 					return MGL.retinaOn ? 1 : 0;
 				case BLEND:
 					return MGL.blendOn ? 1 : 0;
+				case LOW_LATENCY:
+					return MGL.beatOn ? 1 : 0;
+				case LOW_LATENCY_BATTERY:
+					return MGL.beatBattery ? 1 : 0;
 				case SKIP:
 					return MGL.skipOn ? 1 : 0;
 				case LATE:

@@ -741,6 +741,7 @@ public final class LunarCompatTest {
 	/** lunar-async: the render thread never waits for a drawable, the newest frame is shown, no frame twice or out of order. */
 	private static void asyncPresent() throws Exception {
 		final String render = Thread.currentThread().getName(), own = "Graft present";
+		MGL.earlyOn = false; // see drawableFirst
 		MGL.setVSync(false);
 		MGL.setLayer(0x99990L);
 		for (int mode = 0; mode < 2; mode++) {
@@ -831,6 +832,184 @@ public final class LunarCompatTest {
 		Objc.presentLog.clear();
 		MGL.present();
 		check(logged("presentDrawable:", render).size() == 1, "vsync presents on the render thread");
+		drawableFirst(render, own);
+		vsyncClock();
+		vsyncBeat();
+		onDisplay();
+	}
+
+	/** lunar-early: every frame's drawable is there before the frame is begun, on both ways of presenting. */
+	private static void drawableFirst(String render, String own) throws Exception {
+		MGL.earlyOn = MGL.earlyFree = true;
+		MGL.present(); // takes the first one ahead
+		Objc.presentLog.clear();
+		for (int i = 0; i < 5; i++) {
+			MGL.present();
+		}
+		String order = "";
+		synchronized (Objc.presentLog) {
+			for (String line : Objc.presentLog) {
+				order += line.startsWith("nextDrawable") ? "n" : line.startsWith("presentDrawable:") ? "p" : "";
+			}
+		}
+		check(order.equals("pnpnpnpnpn"), "vsync: present, then the next drawable (" + order + ")");
+		Win.width = 80; // the one in hand has the old size
+		Objc.presentLog.clear();
+		MGL.present();
+		check(logged("nextDrawable", render).size() == 2 && logged("presentDrawable:", render).size() == 1, "vsync: another drawable after a resize");
+		Objc.noDrawable = true;
+		MGL.present(); // shows the one in hand, gets none
+		Objc.presentLog.clear();
+		MGL.present();
+		check(logged("nextDrawable", render).size() == 1 && logged("presentDrawable:", render).isEmpty(), "vsync: not on screen, asked once a frame");
+		Objc.noDrawable = false;
+		MGL.present();
+		// vsync off: the render thread gives its drawable back, the present thread takes one ahead
+		MGL.setVSync(false);
+		Objc.presentLog.clear();
+		for (int i = 0; i < 40; i++) {
+			MGL.present();
+			Thread.sleep(2);
+		}
+		final java.lang.reflect.Field held = field("apHeld");
+		check(field("ndHeld").getLong(null) == 0L && logged("nextDrawable", render).isEmpty(), "vsync off: none on the render thread");
+		waitFor(() -> {
+			try {
+				return MGL.apReady < 0 && held.getLong(null) != 0L;
+			} catch (IllegalAccessException e) {
+				return false;
+			}
+		});
+		int taken = logged("nextDrawable", own).size(), shown = logged("presentDrawable:", own).size();
+		check(shown >= 4 && taken - shown <= 1 && taken >= shown && held.getLong(null) != 0L, "vsync off: one drawable ahead (" + taken + ", " + shown + ")");
+		Win.width = 64;
+		MGL.present(); // a resize while the present thread holds one must not block
+		check(!MGL.apFailed, "resize while a drawable is held");
+		MGL.setVSync(true);
+		waitFor(() -> {
+			try {
+				return held.getLong(null) == 0L;
+			} catch (IllegalAccessException e) {
+				return false;
+			}
+		});
+		eq(held.getLong(null), 0L, "vsync on: the present thread gives its drawable back");
+		MGL.earlyOn = MGL.earlyFree = false;
+		MGL.present();
+	}
+
+	/** lunar-clock: one frame for each place (70 and every 100 from it), whichever of them is given. */
+	private static void vsyncClock() {
+		long p = 100000000L;
+		for (long base : new long[] {70, 170, 1070}) {
+			long b = base * p / 100;
+			eq(MGL.clockStart(70 * p / 100, p, b, p), 170 * p / 100, "the next place");
+			eq(MGL.clockStart(71 * p / 100, p, b, p), 170 * p / 100, "after a start a little late too");
+			eq(MGL.clockStart(170 * p / 100, 175 * p / 100, b, p), 270 * p / 100, "none is used twice");
+			eq(MGL.clockStart(70 * p / 100, 170 * p / 100 + 900000L, b, p), 170 * p / 100, "a little late: at once");
+			eq(MGL.clockStart(70 * p / 100, 200 * p / 100, b, p), 270 * p / 100, "a long frame: the next place that is left");
+			eq(MGL.clockStart(70 * p / 100, 445 * p / 100, b, p), 470 * p / 100, "and after a hitch");
+		}
+	}
+
+	/** lunar-beat and lunar-free against a display (Sim): 0.4 ms of work a frame, 1.5 ms in one of 20 a second. */
+	private static void onDisplay() throws Exception {
+		field("paceScreen").setLong(null, 0L);
+		field("presentInterval").setLong(null, 0L);
+		field("paceKeyTs").setLong(null, 0L);
+		MGL.earlyOn = MGL.beatOn = MGL.freeOn = MGL.paceAsync = true;
+		MGL.lateOn = MGL.blendOn = false;
+		MGL.gridMode = 1;
+		MGL.gridMax = 8;
+		String render = Thread.currentThread().getName();
+		for (int run = 0; run < 4; run++) {
+			boolean sync = run == 0;
+			MGL.blendOn = run >= 2;
+			field("paceSync").setInt(null, 0);
+			field("presentInterval").setLong(null, 0L);
+			field("paceVsync").setLong(null, 0L);
+			MGL.setVSync(sync);
+			Sim.begin();
+			Objc.presentLog.clear();
+			int made = 0;
+			long tick = 0L, blocked = 0L;
+			for (long from = System.nanoTime(), now; (now = System.nanoTime()) - from < 2500000000L; made++) {
+				long work = 400000L;
+				if (now - tick > 50000000L) {
+					tick = now;
+					work = 1500000L;
+					field("ftUploads").setInt(null, 9);
+				}
+				while (System.nanoTime() - now < work) {
+				}
+				if (run == 3 && made % 400 == 399) {
+					Win.width = Win.width == 64 ? 80 : 64; // resizes meanwhile
+				}
+				MGL.present();
+				if (System.nanoTime() - now > 30000000L) {
+					blocked++;
+				}
+			}
+			int late = 0, n;
+			double wait = 0;
+			synchronized (Sim.class) {
+				n = Sim.frames.size();
+				for (int i = n / 2; i < n; i++) {
+					late += Sim.frames.get(i)[1] - Sim.frames.get(i - 1)[1] > Sim.P * 3 / 2 ? 1 : 0;
+					wait += (Sim.frames.get(i)[1] - Sim.frames.get(i)[0]) / 1e6 / (n - n / 2);
+				}
+			}
+			String what = (sync ? "vsync" : "free " + MGL.freeK + " a refresh") + ", run " + run + ": " + made + " frames, " + n + " shown, late " + late
+				+ String.format(", hand-over to screen %.1f ms", wait);
+			System.err.println(what);
+			check(n > 200 && late <= 30 && wait < 12.0, what);
+			check(sync ? made - n < 5 : made > 2 * n, "frames made, " + what);
+			check(Sim.badRelease == 0 && Sim.most <= 2, "no drawable released twice or hoarded (" + Sim.badRelease + ", " + Sim.most + ")");
+			check(sync || logged("nextDrawable", render).isEmpty(), "vsync off: the render thread never asks for a drawable");
+			check(blocked < 3, "never blocked for long: " + blocked);
+		}
+		Win.width = 64;
+		MGL.freeOn = false; // back to the present thread: the fetched one is given back
+		MGL.present();
+		waitFor(() -> {
+			try {
+				return field("fetched").getLong(null) == 0L;
+			} catch (Exception e) {
+				return false;
+			}
+		});
+		eq(field("fetched").getLong(null), 0L, "free off: the drawable is given back");
+		Sim.on = false;
+		MGL.beatOn = MGL.earlyOn = MGL.blendOn = false;
+		MGL.gridMode = 0;
+		MGL.gridReset();
+	}
+
+	/** lunar-beat: refreshes at 100, 200, ...; the frame has to be handed over by 5 after one. */
+	private static void vsyncBeat() {
+		for (long v : new long[] {0, 300, 900}) {
+			eq(MGL.beatTarget(300, 310, 10, v, 100, 5), 400L, "beat: the refresh after the last one");
+			eq(MGL.beatTarget(303, 310, 10, v, 100, 5), 400L, "beat: the last one read a little off");
+			eq(MGL.beatTarget(300, 395, 10, v, 100, 5), 400L, "beat: just in time");
+			eq(MGL.beatTarget(300, 396, 10, v, 100, 5), 500L, "beat: too late for it, the one after");
+			eq(MGL.beatTarget(300, 830, 10, v, 100, 5), 900L, "beat: after a hitch");
+			eq(MGL.beatTarget(400, 310, 10, v, 100, 5), 500L, "beat: one is left out after a late hand-over");
+		}
+		eq(MGL.freeStep(2, 8, 0), 3, "free: a step up is tried");
+		eq(MGL.freeStep(3, 8, 6), 2, "free: and taken back");
+		eq(MGL.freeStep(2, 8, 0), 2, "free: the next try comes later");
+		eq(MGL.freeStep(2, 8, 5), 3, "free: a few late ones do not count");
+		eq(MGL.freeStep(5, 2, 0), 2, "free: the game's limit");
+		eq(MGL.freeStep(1, 8, 60), 1, "free: at least one");
+		eq(MGL.beatDrainGap(15, 1000), 15L, "beat: drained long ago");
+		eq(MGL.beatDrainGap(15, 20), 30L, "beat: drained again at once: wait longer");
+		eq(MGL.beatDrainGap(1000, 20), 1200L, "beat: at most ten seconds");
+		long ms = 1000000L;
+		eq(MGL.beatBegin(100 * ms, 0, ms, 4 * ms, 0), 96 * ms, "beat: ticks not known: room for one");
+		eq(MGL.beatBegin(100 * ms, 0, ms, 4 * ms, 200 * ms), 99 * ms, "beat: no tick due");
+		eq(MGL.beatBegin(100 * ms, 0, ms, 4 * ms, 95 * ms), 96 * ms, "beat: a tick is due before");
+		eq(MGL.beatBegin(100 * ms, 0, ms, 4 * ms, 98 * ms), 98 * ms - 300000L, "beat: due in between: left to the next frame");
+		eq(MGL.beatBegin(100 * ms, 0, ms, ms / 2, 0), 99 * ms, "beat: never later than a frame without a tick");
 	}
 
 	private static int pick(int k, long workNs, long gpuNs) throws Exception {

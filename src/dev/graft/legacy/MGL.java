@@ -508,6 +508,7 @@ public final class MGL {
 	// ---------------------------------------------------------------- presentation
 
 	private static long layer;
+	private static int layerW, layerH; // size of the drawables to come; under AP_LAYER
 	private static long defColor, defDepth;
 	private static int defW, defH;
 	private static boolean vsync = true;
@@ -532,6 +533,8 @@ public final class MGL {
 		if (layer != 0L) {
 			synchronized (AP_LAYER) { // lunar-async: not while the present thread holds a drawable of the old size
 				Objc.drawableSize(layer, w, h);
+				layerW = w;
+				layerH = h;
 				objc_msgSend(layer, sel("setContentsScale:"), (double)retinaScale); // lunar-retina: drawable pixels per point
 			}
 		}
@@ -630,6 +633,32 @@ public final class MGL {
 					skipOn = !skipOn;
 					gridReset();
 				}
+				v = p.getProperty("drawableFirst"); // lunar-early: see earlyOn
+				if (v != null && earlyOn != "true".equalsIgnoreCase(v.trim())) {
+					earlyOn = !earlyOn;
+					layerMode();
+				}
+				v = p.getProperty("vsyncClock"); // lunar-clock: see clockOn
+				if (v != null) {
+					clockOn = "true".equalsIgnoreCase(v.trim());
+				}
+				v = p.getProperty("vsyncBeat"); // lunar-beat: see beatOn
+				if (v != null) {
+					beatConfig("true".equalsIgnoreCase(v.trim()));
+				}
+				try {
+					beatAim = Math.max(-6000, Math.min(800, Integer.parseInt(p.getProperty("vsyncAim", "0").trim()))) * 1000L;
+					freeAim = Math.max(-8000, Math.min(800, Integer.parseInt(p.getProperty("lowLatencyAim", "0").trim()))) * 1000L;
+					freeAimWindow = Math.max(-8000, Math.min(800, Integer.parseInt(p.getProperty("lowLatencyAimWindow", "-3000").trim()))) * 1000L;
+					beatAimWindow = Math.max(-8000, Math.min(800, Integer.parseInt(p.getProperty("vsyncAimWindow", "-5000").trim()))) * 1000L;
+					beatSpin = Math.max(0, Math.min(4000, Integer.parseInt(p.getProperty("vsyncSpin", "1000").trim()))) * 1000L;
+				} catch (NumberFormatException e) {
+					// as it was
+				}
+				realtimeOn = !"false".equalsIgnoreCase(p.getProperty("vsyncRealtime", "true").trim());
+				freeOn = "true".equalsIgnoreCase(p.getProperty("lowLatencyFree", "false").trim());
+				beatBattery = "true".equalsIgnoreCase(p.getProperty("vsyncBeatBattery", "false").trim());
+				beatTicks = "true".equalsIgnoreCase(p.getProperty("vsyncTicks", "false").trim());
 				v = p.getProperty("renderPriority"); // lunar-prio: see prioOn
 				if (v != null) {
 					prioOn = "true".equalsIgnoreCase(v.trim());
@@ -653,6 +682,7 @@ public final class MGL {
 
 	/** The window's CAMetalLayer (see {@link Win}). */
 	static void setLayer(long l) {
+		dropDrawable(); // of the layer before
 		layer = l;
 		send(l, "setDevice:", device);
 		send(l, "setPixelFormat:", BGRA8);
@@ -681,6 +711,479 @@ public final class MGL {
 	static boolean paceDispSync = !"false".equals(System.getProperty("graft.presentSync"));
 	static int paceDrawables;
 
+	// lunar-early: with vsync the drawable is taken before the frame that goes into it is begun. A frame that was finished
+	// first and then waited for its drawable had read the mouse 5.4 ms too early. With the drawable in hand the wait comes
+	// before the input is read (Win.update). It needs a third drawable: the display keeps the others for longer than a
+	// refresh. Measured in game (3600x2200, 120 Hz), from the start of a frame to the screen:
+	//   fullscreen, 3 drawables: 24.0 ms at 120 fps, every one of 600 frames a refresh apart; without this 32.2 ms
+	//   fullscreen, 2 drawables: 39 fps; without this 56 fps (so vsync in fullscreen needs the third one in any case)
+	//   a window,   3 drawables: 32.4 ms at 120 fps, a frame queues; without this, 2 drawables, 32.3 ms: no worse
+	//   a window,   2 drawables: 80 fps
+	// (3600x2200 is the size in a window; full screen is 3600x2256. The fullscreen runs above had the game in fullscreen by
+	// its own option, but maybe not the window: Win.setFullscreen did not pick up the new size then.)
+	// drawableFirst in config/graft.properties, -Dgraft.drawableFirst; field 17 of the pacing file.
+	static volatile boolean earlyOn = !"false".equals(System.getProperty("graft.drawableFirst"));
+	// The same without vsync, where the present thread takes the drawable ahead (apTake). Off: not shown to help yet.
+	// Handed over up to 5.5 ms after a refresh a frame is on screen at the third refresh, from 6.5 ms on at the fourth (GPU
+	// done 1.5 ms after the hand-over), and frames are handed over at 7 to 8 ms: 26 ms from start to screen. Aimed at an
+	// earlier edge (paceBoundary -2000) it was 24.4 ms. earlyEdge stands in for paceBoundary here.
+	// -Dgraft.drawableFirstFree=true; 2 in field 17 of the pacing file, the edge in us in field 18.
+	static volatile boolean earlyFree = Boolean.getBoolean("graft.drawableFirstFree");
+	static long earlyEdge = Integer.getInteger("graft.earlyEdge", -500) * 1000L;
+	// lunar-clock: with vsync, frames are started by the display's clock (the grid of lateDraw, one place per refresh), not
+	// by when a drawable comes back. Off: it was meant to empty the queue of finished frames and save a refresh, and did
+	// not. In fullscreen a frame is on screen at the third refresh either way; all there is to gain is a later start
+	// (earlyEdge), which costs refreshes. Measured (fullscreen, 3 drawables, 120 Hz, 3600x2200, GPU 7 ms a frame at the
+	// clock it picks for this load), start of a frame to the screen: without this 24.0 ms; edge 1500: 23.3 ms, 3 of 597
+	// refreshes missed; 2500: 22.2 ms, 7 of 593; 3300: 21.2 ms, 26 of 573; 4000: 20.3 ms, 62 of 538; -500: 79 fps.
+	// vsyncClock in config/graft.properties, -Dgraft.vsyncClock; field 19 of the pacing file.
+	static volatile boolean clockOn = Boolean.getBoolean("graft.vsyncClock");
+
+	private static boolean clock() {
+		return clockOn && earlyOn && vsync && PRESENT_PACING;
+	}
+
+	// lunar-beat: with vsync in fullscreen a frame handed over by 0.85 ms after a refresh is on screen two refreshes after it,
+	// a later one three (Pt, every recording of 2026-12-29). The drawable for the next frame comes back 1.04 ms after a
+	// refresh, just too late, so a frame begun then takes 24 ms. Here it is begun so late that its render thread work ends
+	// beatAim after the next refresh instead: 16 ms and that work. A frame that runs a game tick (20 a second) takes several
+	// times as long as the others, so the ticks are foretold and those frames begun earlier.
+	// Measured in game, 18 s each, fullscreen at 3600x2256, start of a frame to the screen: off 24.1 ms, 16 of 2144 refreshes
+	// late; aim 0 spin 1000: 12.9 ms, 3 of 2154; aim 0 spin 1500: 11.7 ms, 7 of 2147; aim -300 spin 500: 14.3 ms, 12 of 2145.
+	// There a frame is on screen one refresh after its own, at 3600x2200 (earlier the same day) it was two. The spinning and
+	// the real-time thread cost CPU time: 44% of a core for the game against 18%.
+	// CAMetalDisplayLink with a frame latency of 1 gave the same 24.1 ms (in game, 120 fps), so it is not used.
+	// vsyncBeat, vsyncAim, vsyncSpin, vsyncRealtime, vsyncTicks in config/graft.properties; fields 20 to 24 of the pacing file.
+	static volatile boolean beatOn = Boolean.getBoolean("graft.vsyncBeat");
+	// In a window a frame is composited and needs its GPU work done well before the refresh, or it is on screen three
+	// refreshes later, not two (6 s each, 3600x2200): off 32.5 ms, 119 fps, 3 of 716 late; aim 0: 104 fps, 95 of 621;
+	// -2000: 113 fps, 41 of 677; -5000: 26.4 ms, 119 fps, 3 of 714; -6000: 27.2 ms, 8 of 711. So it has an aim of its own.
+	static volatile long beatAimWindow = -5000000L;
+	static volatile boolean beatBattery; // also while the computer runs on its battery
+	static volatile long beatAim = 0L, beatSpin = 1000000L; // ns; waiting without sleep keeps the core's clock up
+	static volatile boolean beatTicks, realtimeOn = true;
+	private static final long LATCH = 800000L, TICK = 50000000L; // measured at 850 to 900 us for the command buffer's kernel end
+	private static final long[] beatWork = new long[128]; // 0-63 frames without a tick, 64-127 with one
+	private static final int[] beatAt = new int[2];
+	private static long beatRefresh, beatFrom, beatCommit, tickBase;
+	private static boolean beatTicked, realtimeIs;
+	private static int tickOdd;
+	private static final long[] beatFor = new long[16], beatShown = new long[2]; // the refresh a frame was handed over for
+	private static long beatSeq, beatJudged; // frames handed over; reports of older ones than beatJudged say nothing new
+	private static long beatDrainAt, beatDrainGap = 15L, beatDrained; // frames: no draining before, the wait after the next, when it was
+	private static boolean beatFull, onBattery;
+	private static long batteryAt;
+	static int ftBeatLate, ftBeatDrained;
+
+	private static boolean beat() {
+		return beatOn && earlyOn && vsync && PRESENT_PACING && (beatBattery || !onBattery);
+	}
+
+	/** The refresh the next frame is made for: one for each, and one it can still make. */
+	static long beatTarget(long last, long now, long work, long v, long period, long aim) {
+		long next = v + (Math.floorDiv(last + period / 2L - v, period) + 1L) * period;
+		return Math.max(next, v - Math.floorDiv(v + aim - now - work, period) * period);
+	}
+
+	/** When to begin the frame for that refresh; tick = when the next game tick is due, 0 = not known. */
+	static long beatBegin(long target, long aim, long plain, long ticked, long tick) {
+		long late = target + aim - plain, early = Math.min(late, target + aim - ticked);
+		return tick == 0L || tick <= early ? early : tick <= late ? Math.max(early, tick - 300000L) : late;
+	}
+
+	/** The time that all but the longest few of these frames keep within. */
+	private static long beatNeed(int kind, int of) {
+		int n = Math.min(beatAt[kind], 64);
+		if (n < 8) {
+			return kind == 0 && of > 2 ? 1500000L : 3000000L;
+		}
+		long[] a = java.util.Arrays.copyOfRange(beatWork, kind * 64, kind * 64 + n);
+		java.util.Arrays.sort(a);
+		return Math.max(200000L, Math.min(a[n - 1 - n / of], 6500000L));
+	}
+
+	/** Whether the window is a full screen of its own, where the display takes the frames without compositing them. */
+	private static boolean fullscreen() {
+		long view = send(layer, "delegate"), window = view == 0L ? 0L : send(view, "window");
+		return window != 0L && (send(window, "styleMask") & 1L << 14) != 0L;
+	}
+
+	/** After a refresh left out in vain, or for a moment only, the next one waits twice as long: each shows a frame twice. */
+	static long beatDrainGap(long gap, long since) {
+		return since < 240L ? Math.min(gap * 2L, 1200L) : 15L;
+	}
+
+	/** Whether frames can be begun by the display's clock now. */
+	private static boolean beatReady(long now) {
+		long v = paceVsync, period = pacePeriod;
+		if ((frameNumber & 15) == 0) {
+			try {
+				gridFront = Win.isActive();
+			} catch (Throwable t) {
+				gridFront = true;
+			}
+			boolean full = fullscreen();
+			if (full != beatFull) {
+				beatFull = full;
+				beatRefresh = 0L; // another aim, another queue
+			}
+		}
+		boolean slow = paceLimitFrame == frameNumber - 1 && paceLimitFps < (1000000000L + period / 2L) / period;
+		if (slow || !gridFront || paceSync != 1 || v == 0L || now - v > 250000000L || v - now > period) {
+			beatRefresh = 0L;
+			return false;
+		}
+		return true;
+	}
+
+	private static void beatEnter(long now) {
+		beatRefresh = now + 2L * pacePeriod; // whatever is queued is shown meanwhile
+		beatJudged = beatDrainAt = ++beatSeq;
+		beatDrainGap = 15L;
+		beatDrained = beatSeq - 240L;
+		beatAt[0] = beatAt[1] = 0;
+		tickBase = 0L;
+	}
+
+	/** Learns from the frame that has just ended how long one takes, and when the ticks come. */
+	private static void beatLearn() {
+		int kind = beatTicked ? 1 : 0;
+		beatWork[kind * 64 + (beatAt[kind]++ & 63)] = beatCommit - beatFrom;
+		if (beatTicked) {
+			long off = tickBase == 0L ? 0L : Math.floorMod(beatFrom - tickBase + 2000000L, TICK) - 2000000L;
+			if (tickBase == 0L || off > 12000000L && ++tickOdd >= 3) {
+				tickBase = beatFrom;
+				tickOdd = 0;
+			} else if (off <= 12000000L) { // a tick runs in the first frame begun after it is due
+				tickOdd = 0;
+				tickBase = beatFrom - Math.max(0L, off - 20000L);
+			}
+		}
+	}
+
+	/** The frame that has just ended was handed to the display: is its refresh used up, or more than that? */
+	private static void beatHanded() {
+		long period = pacePeriod;
+		// Handed over too late for its refresh it takes the next frame's; without leaving that one out every
+		// frame from then on would wait a refresh longer.
+		while (beatCommit > beatRefresh + LATCH) {
+			beatRefresh += period;
+			ftBeatLate++;
+		}
+		beatFor[(int)beatSeq & 15] = beatRefresh;
+		// On screen a refresh later than it can be (one after its own in fullscreen, two in a window): one waits in the
+		// queue ahead of every frame, for good. Leaving one refresh out here empties it; the display has a frame for each
+		// refresh all the same.
+		Beat.shown0(beatShown);
+		long seq = beatShown[0];
+		if (seq >= beatJudged && beatSeq >= beatDrainAt && beatSeq - seq < 16L
+				&& beatShown[1] - beatFor[(int)seq & 15] > (beatFull ? period * 3L / 2L : period * 5L / 2L)) {
+			beatDrainGap = beatDrainGap(beatDrainGap, beatSeq - beatDrained);
+			beatDrained = beatSeq;
+			beatDrainAt = beatSeq + beatDrainGap;
+			beatRefresh += period;
+			beatJudged = beatSeq + 1L;
+			ftBeatDrained++;
+		}
+		beatSeq++;
+	}
+
+	/** When the frame for this refresh is to begin. */
+	private static long beatStart(long target, long aim, boolean ticks) {
+		long tick = tickBase == 0L || !ticks ? 0L : tickBase + (Math.floorDiv(beatFrom - tickBase, TICK) + 1L) * TICK;
+		return beatBegin(target, aim, beatNeed(0, 20), beatNeed(1, 20), tick);
+	}
+
+	private static void beatSleep(long start, long end) {
+		for (long left; (left = start - beatSpin - System.nanoTime()) > 60000L;) {
+			java.util.concurrent.locks.LockSupport.parkNanos(left - 50000L);
+			if (Thread.currentThread().isInterrupted()) {
+				break;
+			}
+		}
+		long now;
+		while ((now = System.nanoTime()) < start) {
+			// see beatSpin
+		}
+		ftSlept += now - end;
+		beatFrom = paceBegan = now;
+	}
+
+	/** Waits for the start of the next frame. False = not now. */
+	private static boolean beatWait() {
+		long end = System.nanoTime();
+		if (!beatReady(end)) {
+			return false;
+		}
+		if (beatRefresh != 0L) {
+			beatLearn();
+			beatHanded();
+		} else {
+			beatEnter(end);
+		}
+		beatRefresh = beatTarget(beatRefresh, end, beatNeed(0, 2), paceVsync, pacePeriod, LATCH - 50000L);
+		beatSleep(beatStart(beatRefresh, beatFull ? beatAim : beatAimWindow, beatTicks), end);
+		gridStart = 0L;
+		return true;
+	}
+
+	// lunar-free: the same without vsync. The game makes several frames a refresh (freeK, found by trying), evenly spaced,
+	// and the last one of them is begun like the one frame of lunar-beat and is the one that is shown, with the others mixed
+	// into it where frameBlend is on. The render thread hands it over itself, with the command buffer it is drawn by; its
+	// drawable has been waited for by a thread of its own (fetchRun), so the game never waits for the display.
+	// lowLatencyFree, lowLatencyAim, lowLatencyAimWindow in config/graft.properties; field 25 of the pacing file.
+	static volatile boolean freeOn = Boolean.getBoolean("graft.lowLatencyFree"), freeRealtime;
+	static volatile long freeAim = 0L, freeAimWindow = -3000000L;
+	private static boolean freeIs, freeShow;
+	static int freeK = 2;
+	private static int freeWin, freeOver, freeCalm, freeNeed = 1;
+	static int ftFreeNone;
+
+	private static boolean free() {
+		return freeOn && beatOn && earlyOn && !vsync && PRESENT_PACING && paceDispSync && !lateOn && !paceSplit && (beatBattery || !onBattery);
+	}
+
+	/** Every 60 shown frames: one a refresh less when the shown frame was held up by the one before it, else one more now and then. */
+	static int freeStep(int k, int most, int over) {
+		if (k > most) {
+			return Math.max(1, most);
+		}
+		if (over >= 6 && k > 1) {
+			freeCalm = 0;
+			freeNeed = Math.min(freeNeed * 2, 64);
+			return k - 1;
+		}
+		if (over < 6 && k < most && ++freeCalm >= freeNeed) {
+			freeCalm = 0;
+			return k + 1;
+		}
+		return k;
+	}
+
+	/** shown = the frame that has just ended went to the display. */
+	private static boolean freeWait(boolean shown) {
+		long end = System.nanoTime(), period = pacePeriod;
+		if (!beatReady(end)) {
+			return false;
+		}
+		boolean next = freeShow;
+		if (beatRefresh != 0L) {
+			beatLearn();
+			if (shown) {
+				beatHanded();
+			}
+		} else {
+			beatEnter(end);
+			next = true;
+		}
+		long work = beatNeed(0, 2);
+		if (next) {
+			beatRefresh = beatTarget(beatRefresh, end, work, paceVsync, period, LATCH - 50000L);
+		} else { // the same one, unless it cannot be made any more
+			beatRefresh = beatTarget(beatRefresh - period, end, work, paceVsync, period, LATCH - 50000L);
+		}
+		long start = beatStart(beatRefresh, beatFull ? freeAim : freeAimWindow, beatTicks);
+		int most = gridMax;
+		if (paceLimitFrame == frameNumber - 1) {
+			most = (int)Math.max(1L, Math.min(most, paceLimitFps * period / 1000000000L));
+		}
+		if (gridMode >= 2) {
+			freeK = Math.min(gridMode, most);
+		}
+		long step = period / freeK, places = freeK < 2 ? 0L : Math.floorDiv(start - end, step);
+		freeShow = places <= 0L;
+		if (freeShow) {
+			freeWin++;
+			if (end > start + 200000L) {
+				freeOver++;
+			}
+			if (freeWin >= 60) {
+				if (gridMode < 2) {
+					freeK = freeStep(freeK, most, freeOver);
+				}
+				freeWin = freeOver = 0;
+			}
+		}
+		beatSleep(freeShow ? start : start - places * step, end);
+		gridStart = beatFrom; // the limiter has nothing left to do
+		gridK = freeK;
+		gridShow = freeShow;
+		ftGrid++;
+		return true;
+	}
+
+	private static final Object FETCH = new Object();
+	private static Thread fetchThread;
+	private static boolean fetchOn, fetchWant; // under FETCH, as the next two lines
+	private static long fetched; // a retained drawable
+	private static int fetchedW, fetchedH;
+
+	private static void fetchRun() {
+		try {
+			for (;;) {
+				synchronized (FETCH) {
+					while (!fetchOn || !fetchWant) {
+						FETCH.wait();
+					}
+				}
+				long d, p = objc_autoreleasePoolPush();
+				int w, h;
+				try {
+					synchronized (AP_LAYER) { // a resize comes before or after
+						w = layerW;
+						h = layerH;
+						d = send(layer, "nextDrawable");
+						if (d != 0L) {
+							send(d, "retain");
+						}
+					}
+				} finally {
+					objc_autoreleasePoolPop(p);
+				}
+				synchronized (FETCH) {
+					if (d == 0L) {
+						FETCH.wait(5L);
+					} else if (fetchOn) {
+						fetched = d;
+						fetchedW = w;
+						fetchedH = h;
+						fetchWant = false;
+						FETCH.notifyAll();
+					} else {
+						send(d, "release");
+					}
+				}
+			}
+		} catch (Throwable t) {
+			freeOn = false;
+			LOG.warn("Graft: low latency without vsync switched off", t);
+		}
+	}
+
+	private static void fetchSet(boolean on) {
+		synchronized (FETCH) {
+			fetchOn = fetchWant = on;
+			if (!on && fetched != 0L) {
+				send(fetched, "release");
+				fetched = 0L;
+			}
+			if (on && fetchThread == null) {
+				fetchThread = new Thread(MGL::fetchRun, "Graft drawables");
+				fetchThread.setDaemon(true);
+				fetchThread.start();
+			}
+			FETCH.notifyAll();
+		}
+	}
+
+	/** Render thread: the drawable that has been waited for into its hand; false = there is none yet. */
+	private static boolean fetchTake() {
+		synchronized (FETCH) {
+			if (fetched == 0L) {
+				try {
+					FETCH.wait(1L); // a moment's bad luck
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			if (fetched == 0L) {
+				return false;
+			}
+			long d = fetched;
+			fetched = 0L;
+			fetchWant = true;
+			if (fetchedW != layerW || fetchedH != layerH) {
+				send(d, "release");
+				FETCH.notifyAll();
+				return false;
+			}
+			ndHeld = d;
+			ndW = fetchedW;
+			ndH = fetchedH;
+			return true; // the thread is woken by fetchNext once this one has been handed over
+		}
+	}
+
+	private static void fetchNext() {
+		synchronized (FETCH) {
+			FETCH.notifyAll();
+		}
+	}
+
+	/** Render thread, once a frame. */
+	private static void beatApply() {
+		if (beatOn && !Beat.loaded()) {
+			beatOn = false;
+		}
+		if (beatOn && !beatBattery) {
+			long now = System.nanoTime();
+			if (batteryAt == 0L || now - batteryAt > 5000000000L) {
+				batteryAt = now;
+				onBattery = Beat.battery0();
+			}
+		}
+		boolean rt = realtimeOn && (beat() || freeRealtime && free()) && gridFront;
+		if (rt != realtimeIs) {
+			realtimeIs = rt;
+			if (!Beat.realtime0(rt ? 8333333L : 0L, 3000000L, 6000000L)) {
+				LOG.warn("Graft: no real-time thread");
+			}
+		}
+	}
+
+	private static void beatConfig(boolean on) {
+		if (on != beatOn) {
+			beatOn = on;
+			beatRefresh = 0L;
+		}
+	}
+
+	private static long ndHeld, ndWait; // retained; how long it took to get
+	private static int ndW, ndH;
+	private static boolean ndMissed;
+
+	/** End of present() with vsync: waits for the next frame's drawable. */
+	private static void takeDrawable() {
+		if (!earlyOn || !vsync) {
+			return;
+		}
+		long from = System.nanoTime();
+		ndW = layerW;
+		ndH = layerH;
+		ndHeld = send(layer, "nextDrawable");
+		if (ndHeld != 0L) {
+			send(ndHeld, "retain");
+		}
+		ndMissed = ndHeld == 0L; // the window is not on screen: that took a second, present() does not try again
+		ndWait = System.nanoTime() - from;
+	}
+
+	/** Where a refresh interval starts for frames to be handed over in, from the refresh. */
+	private static long edge() {
+		return earlyFree && apOn() || clock() ? earlyEdge : paceBoundary;
+	}
+
+	private static void dropDrawable() {
+		if (ndHeld != 0L) {
+			send(ndHeld, "release");
+			ndHeld = 0L;
+		}
+		ndMissed = false;
+	}
+
+	/** The drawable for the finished frame: the one in hand, unless the window has another size by now. */
+	private static long drawable() {
+		long d = ndHeld;
+		if (d != 0L && ndW == layerW && ndH == layerH) {
+			ndHeld = 0L;
+			send(d, "autorelease");
+			return d;
+		}
+		boolean missed = ndMissed;
+		dropDrawable();
+		return missed ? 0L : send(layer, "nextDrawable");
+	}
+
 	private static void layerMode() {
 		if (layer != 0L) {
 			synchronized (AP_LAYER) { // lunar-async
@@ -693,11 +1196,11 @@ public final class MGL {
 	// lunar-perf: with 2 drawables and display sync off, a frame finished while the compositor still holds both drawables
 	// (frame rate above the display's refresh rate) blocks in nextDrawable until the next refresh: about 15% of the render
 	// thread's time in a native stack sample at 130 fps on a 120 Hz panel. With vsync off the layer gets CAMetalLayer's
-	// default of 3; with vsync on it stays at 2 (lowest latency, the wait is the pacing). -Dgraft.drawables=2|3 forces one.
+	// default of 3; with vsync on it stays at 2 (lowest latency, the wait is the pacing) unless earlyOn. -Dgraft.drawables=2|3 forces one.
 	private static final int DRAWABLES = Integer.getInteger("graft.drawables", 0);
 
 	private static long drawables() {
-		return paceDrawables == 2 || paceDrawables == 3 ? paceDrawables : DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : vsync || paceDispSync || !PRESENT_PACING ? 2L : 3L;
+		return paceDrawables == 2 || paceDrawables == 3 ? paceDrawables : DRAWABLES == 2 || DRAWABLES == 3 ? DRAWABLES : (vsync || freeIs) && earlyOn ? 3L : vsync || paceDispSync || !PRESENT_PACING ? 2L : 3L;
 	}
 
 	// lunar-perf: present pacing. A window on macOS is composited once per display refresh, so with vsync off every
@@ -776,8 +1279,8 @@ public final class MGL {
 		paceSync = 1;
 	}
 
-	// 1 = hand this frame to the display, 0 = drop it, -1 = no usable refresh time (use the fixed schedule).
-	private static int paceDue(long now) {
+	/** The display's last refresh. */
+	private static void paceRefresh(long now) {
 		if (paceVsync == 0L || now - paceVsyncReadAt > (ftData != null ? 0L : 3000000L)) { // every frame while recording
 
 			paceVsyncReadAt = now;
@@ -788,12 +1291,23 @@ public final class MGL {
 			}
 			paceVsync = v;
 		}
+	}
+
+	// 1 = hand this frame to the display, 0 = drop it, -1 = no usable refresh time (use the fixed schedule).
+	private static int paceDue(long now) {
+		paceRefresh(now);
 		long v = paceVsync, period = pacePeriod;
 		if (v == 0L || now - v > 250000000L || v - now > period) {
 			return -1;
 		}
+		if (freeIs && beatRefresh != 0L) { // lunar-free
+			if (!freeShow) {
+				ftNewer++;
+			}
+			return freeShow ? 1 : 0;
+		}
 		long lat = paceGpu ? gpuLat : 0L, eff = now + lat; // lunar-pace: when the frame is ready for the display, see gpuLat
-		long start = v + paceBoundary + Math.floorDiv(eff - v - paceBoundary, period) * period; // this frame's refresh interval
+		long edge = edge(), start = v + edge + Math.floorDiv(eff - v - edge, period) * period; // this frame's refresh interval
 		if (gridSlot && gridStart != 0L && gridK > 0) {
 			// lunar-pace: on the grid the frame to show is the one that started in the grid's shown place, however long
 			// it then took. The rules below judge by the hand-over time: an in-between frame that ran a game tick came
@@ -1140,8 +1654,19 @@ public final class MGL {
 		return 1;
 	}
 
+	/** lunar-clock: the render thread's typical frame fits into a refresh. */
+	private static boolean clockFits(long period) {
+		System.arraycopy(gridBusy, 0, gridTmp, 0, 32);
+		java.util.Arrays.sort(gridTmp);
+		return gridTmp[16] <= period * 9L / 10L;
+	}
+
 	// Frames per refresh interval for the next frame; 0 = no grid.
 	private static int gridPick(long period) {
+		if (clock()) { // lunar-clock
+			boolean slow = paceLimitFrame == frameNumber - 1 && paceLimitFps < (1000000000L + period / 2L) / period;
+			return slow || paceSync != 1 || paceVsync == 0L || !gridFront ? 0 : clockFits(period) ? 1 : 0;
+		}
 		if (gridMode == 0 && !lateOn || vsync || !PRESENT_PACING || paceSync != 1 || paceVsync == 0L || !gridFront) {
 			gridUp = gridWin = gridWinOver = 0;
 			return 0;
@@ -1300,6 +1825,17 @@ public final class MGL {
 		return k;
 	}
 
+	/**
+	 * lunar-clock: when to start the next frame: at the one of the places (base and every period from it) that follows the
+	 * last start, one frame for each. The GPU's time does not count here: it slows its clock until a frame takes most of a
+	 * refresh (3600x2200: 1.6 ms a frame at 560 fps, 5 to 7.5 ms at 60 to 120), and leaving out a refresh for that made it
+	 * slower still (60 fps).
+	 */
+	static long clockStart(long last, long now, long base, long period) {
+		long start = base + Math.floorDiv(last + period / 2L - base + period - 1L, period) * period;
+		return now - start > 1000000L ? start + ((now - start - 1000000L + period - 1L) / period) * period : start;
+	}
+
 	/** End of present(): holds the next frame until its place on the display's clock. */
 	private static void gridWait() {
 		long end = System.nanoTime(), period = pacePeriod, v = paceVsync;
@@ -1349,10 +1885,15 @@ public final class MGL {
 		// 1.0 ms) the frame before it, which waits for the shown frame's GPU work, ran 0.5-0.9 ms into that early place:
 		// counted as late often enough, the grid left two per refresh after 16 s and showed 120 fps. So the wait itself
 		// sets the lead: every 16 shown frames it moves by what their median wait is above or below a millisecond.
-		long want = Math.max(500000L, Math.min(work + (paceGpu ? gpuLat : 0L) + paceSafety + 500000L,
-				paceDispSync ? Math.max(period / 2L, period - 1500000L) : period));
-		boolean late = lateOn && apOn(); // lunar-late
-		if (!paceDispSync) {
+		// lunar-early: with the drawable in hand nothing holds the hand-over back, and the wait for it says nothing about the
+		// lead (it only pulled the hand-over to where drawables come back, behind the edge): the frame has to be done at the
+		// edge, its GPU work included.
+		boolean clock = clock(), early = earlyFree && apOn() || clock;
+		long edge = edge();
+		long want = Math.max(500000L, Math.min(work + (paceGpu || early ? gpuLat : 0L) + paceSafety + 500000L,
+				clock ? period : paceDispSync ? Math.max(period / 2L, period - 1500000L) : period));
+		boolean late = lateOn && apOn() || clock; // lunar-late
+		if (!paceDispSync || early) {
 			gridShift = 0L;
 		} else if (gridWorkAt - gridShiftAt >= 16) {
 			gridShiftAt = gridWorkAt;
@@ -1365,7 +1906,7 @@ public final class MGL {
 		}
 		gridShift = Math.max(0L, Math.min(gridShift, want - 500000L)); // the lead stays at half a millisecond or more
 		want -= gridShift;
-		if (late) {
+		if (late && !early) {
 			// The median: the longest of the last few jumped by milliseconds with other work on the GPU. The start moves in
 			// small steps, so the game time between two frames stays a refresh and no place comes twice.
 			System.arraycopy(gpuLats, 0, gridTmp2, 0, 8);
@@ -1377,10 +1918,10 @@ public final class MGL {
 			}
 			want = gridLead + Math.max(-30000L, Math.min(want - gridLead, 150000L));
 		}
-		if (late || want > gridLead + 150000L || want < gridLead - 500000L) {
+		if (late && !early || want > gridLead + 150000L || want < gridLead - 500000L) {
 			gridLead = want;
 		}
-		long base = v + paceBoundary - gridLead;
+		long base = v + edge - gridLead;
 		long place = Math.floorDiv(end - base + step - 1L, step);
 		long start = base + place * step; // the first grid point from now on
 		// A frame that ran past a grid point goes at once, in that point's place, rather than idle a whole step: always
@@ -1401,13 +1942,25 @@ public final class MGL {
 		// lunar-late: started much after its place it would come a refresh later, with the next one right behind it.
 		if (gridStart != 0L && (late ? gridStart < passed - step / 4L && end - passed < 1000000L
 				: Math.floorMod(place - 1L, (long)k) == 0L
-				? gridStart < passed - step / 4L && (!paceDispSync || end < passed + gridLead - paceBoundary)
+				? gridStart < passed - step / 4L && (!paceDispSync || end < passed + gridLead - edge)
 				: (paceDispSync || end - gridStart > step) && end - passed < step / 2L
 						// With a limit, one frame per place: a short frame that started in the passed place ends before half
 						// the step too, and each one after it started at once as well (a limit of 240 gave 530 to 630 fps).
 						&& (paceLimitFrame != frameNumber - 1 || gridStart < passed - step / 4L))) {
 			start = end;
 			place--;
+		}
+		if (clock) {
+			start = clockStart(gridStart, end, base, period);
+			if (gridStart == 0L) {
+				start += 2L * period; // see clockOn: whatever is queued is shown meanwhile
+			}
+			for (long left; (left = start - System.nanoTime()) > 60000L;) { // no spinning: a tenth of a millisecond late is no harm
+				java.util.concurrent.locks.LockSupport.parkNanos(left - 50000L);
+				if (Thread.currentThread().isInterrupted()) {
+					break;
+				}
+			}
 		}
 		while (start - System.nanoTime() > 1500000L) {
 			try {
@@ -1454,10 +2007,8 @@ public final class MGL {
 		ftGrid++;
 	}
 
-	private static boolean presentDue(long now) {
-		if (vsync || !PRESENT_PACING) {
-			return true;
-		}
+	/** Refresh rate and clock of the display the window is on, every two seconds. */
+	private static void paceScreenRead(long now) {
 		if (presentInterval == 0L || now - presentIntervalReadAt > 2000000000L) {
 			presentIntervalReadAt = now;
 			long fps = 0L;
@@ -1475,6 +2026,23 @@ public final class MGL {
 			presentInterval = 1005000000L / fps; // half a percent slower than the display, so no frame ever queues
 			pacePeriod = 1000000000L / fps;
 		}
+	}
+
+	private static boolean presentDue(long now) {
+		if (vsync || !PRESENT_PACING) {
+			if (clock() || beat() || ftData != null) {
+				paceScreenRead(now);
+				if (paceSync == 1) {
+					try {
+						paceRefresh(now);
+					} catch (Throwable t) {
+						paceSync = -1;
+					}
+				}
+			}
+			return true;
+		}
+		paceScreenRead(now);
 		if (paceWorkStart != 0L) {
 			paceWork[paceWorkAt++ & 15] = now - paceWorkStart; // how long this frame's work took after the limiter let it go
 			paceWorkStart = 0L;
@@ -1693,6 +2261,9 @@ public final class MGL {
 	static volatile long apBlock; // the present thread's last wait for a drawable
 	static volatile boolean apFailed;
 	private static Thread apThread;
+	private static long apHeld; // lunar-early: the drawable the present thread has taken ahead, retained; that thread only
+	private static int apHeldW, apHeldH;
+	private static volatile long apPubAt; // when the newest frame became ready
 	static int ftReplaced;
 
 	private static boolean apOn() {
@@ -1858,6 +2429,7 @@ public final class MGL {
 			apHold = 0L;
 			apReady = apCur;
 			apCur = -1;
+			apPubAt = System.nanoTime();
 			if (apThread == null) {
 				apThread = new Thread(MGL::apRun, "Graft present"); // a method reference: no new class file
 				apThread.setDaemon(true);
@@ -1871,10 +2443,21 @@ public final class MGL {
 		boolean raised = false;
 		try {
 			while (!apFailed) {
+				if (earlyFree && apOn()) {
+					apTake();
+				}
+				boolean ready;
 				synchronized (AP) {
-					while (apReady < 0) {
-						AP.wait();
+					if (apReady < 0) {
+						AP.wait(apHeld != 0L ? 50L : 0L); // holding a drawable: look now and then whether that is still wanted
 					}
+					ready = apReady >= 0;
+				}
+				if (apHeld != 0L && !(earlyFree && apOn())) {
+					apDrop(); // vsync on: the render thread needs it
+				}
+				if (!ready) {
+					continue;
 				}
 				if (raised != prioOn) {
 					raised = prioOn;
@@ -1892,13 +2475,51 @@ public final class MGL {
 		}
 	}
 
+	/** Present thread: waits for the next frame's drawable (lunar-early). Not kept under the lock: a resize needs that. */
+	private static void apTake() {
+		if (apHeld != 0L) {
+			return;
+		}
+		long p = objc_autoreleasePoolPush();
+		try {
+			synchronized (AP_LAYER) {
+				apHeldW = layerW;
+				apHeldH = layerH;
+				apHeld = send(layer, "nextDrawable");
+				if (apHeld != 0L) {
+					send(apHeld, "retain");
+				}
+			}
+		} finally {
+			objc_autoreleasePoolPop(p);
+		}
+	}
+
+	private static void apDrop() {
+		send(apHeld, "release");
+		apHeld = 0L;
+	}
+
 	/** Present thread: shows the newest finished frame in the next drawable. */
 	static boolean apPresent() {
 		long p = objc_autoreleasePoolPush(), cb = 0L;
 		try {
 			synchronized (AP_LAYER) {
 				long from = System.nanoTime();
-				long drawable = send(layer, "nextDrawable");
+				long drawable = 0L;
+				if (apHeld != 0L) {
+					if (apHeldW == layerW && apHeldH == layerH) {
+						drawable = apHeld;
+						send(drawable, "autorelease");
+						apHeld = 0L;
+						from = Math.min(from, apPubAt); // the frame waited only if it was ready before the drawable was
+					} else {
+						apDrop();
+					}
+				}
+				if (drawable == 0L) {
+					drawable = send(layer, "nextDrawable");
+				}
 				apBlock = System.nanoTime() - from;
 				if (drawable == 0L) {
 					return false;
@@ -2022,8 +2643,19 @@ public final class MGL {
 			prioIs = prioOn;
 			prioSet(prioIs);
 		}
-		boolean async = apOn(); // lunar-async: the present thread takes the drawable
+		boolean free = free(); // lunar-free
+		if (free != freeIs) {
+			freeIs = free;
+			beatRefresh = 0L;
+			layerMode();
+			fetchSet(free);
+		}
+		boolean async = apOn() && !free; // lunar-async: the present thread takes the drawable
 		boolean due = presentDue(ftT0); // lunar-perf: see presentDue
+		if (free && due && !fetchTake()) {
+			due = false; // no drawable is back yet: this picture goes on into the next one
+			ftFreeNone++;
+		}
 		boolean mix = blendOn && blendFailed == 0;
 		boolean unseen = skipNow && async && !due && !mix && !cmdOther && cmdColor != 0L && heldCbs < HELD; // lunar-unseen
 		skipNow = skipOn && async && !mix; // the next frame's
@@ -2036,8 +2668,13 @@ public final class MGL {
 		boolean handed = async && due;
 		long shown = async ? 0L : blendFrame(due); // lunar-blend
 		due &= !async;
+		long early = ndWait; // lunar-early
+		ndWait = 0L;
+		if (!vsync && !free) {
+			dropDrawable(); // vsync has been switched off: the present thread needs it
+		}
 		long ndFrom = due ? System.nanoTime() : 0L;
-		long drawable = due ? send(layer, "nextDrawable") : 0L;
+		long drawable = due ? drawable() : 0L;
 		long ftT1 = System.nanoTime(); // lunar-perf
 		paceDrawWait = due ? ftT1 - ndFrom : 0L; // lunar-pace: time blocked for a drawable is not the frame's work
 		boolean split = drawable != 0L && paceSplit; // lunar-pace: the present in a command buffer of its own
@@ -2051,6 +2688,9 @@ public final class MGL {
 			presentPass(pc, drawable, shown);
 			if (ftData != null) {
 				Pt.mark(drawable, (long)ftFiles << 32 | ftCount); // lunar-pace: when it really appears on screen
+			}
+			if (beatRefresh != 0L && (free || beat())) {
+				Beat.watch0(drawable, beatSeq); // lunar-beat
 			}
 			send(pc, "presentDrawable:", drawable);
 		}
@@ -2089,6 +2729,8 @@ public final class MGL {
 		frameShown[frame] = (drawable != 0L || handed) && !split;
 		frameRow[frame] = ftRow;
 		frameFile[frame] = ftFiles;
+		beatCommit = ftT2; // lunar-beat
+		beatTicked = ftUploads >= 4; // the animated textures, once a tick
 		cmd = 0L;
 		nextSlot();
 		for (int i = 0; i < 4; i++) {
@@ -2109,8 +2751,19 @@ public final class MGL {
 		pool = objc_autoreleasePoolPush();
 		frameNumber++;
 		trFrame(); // lunar-trace
-		ftFrame(ftT0, ftT1, ftT2); // lunar-perf
-		gridWait(); // lunar-pace
+		ftFrame(ftT0, ftT1 + early, ftT2); // lunar-perf
+		beatApply(); // lunar-beat
+		takeDrawable(); // lunar-early
+		boolean beat = beat();
+		if (free && drawable != 0L) {
+			fetchNext();
+		}
+		if (!beat && !freeIs) {
+			beatRefresh = 0L;
+		}
+		if (!(beat ? beatWait() : freeIs && freeWait(drawable != 0L))) {
+			gridWait(); // lunar-pace
+		}
 	}
 
 	// ---------------------------------------------------------------- GL state
@@ -7131,7 +7784,7 @@ public final class MGL {
 			ftGcLast = gc;
 			if (++ftCount >= FT_MAX || now >= ftEnd) {
 				final long[] data = d, xdata = ftX;
-				final long period = pacePeriod, boundary = paceBoundary;
+				final long period = pacePeriod, boundary = edge();
 				final int n = ftCount, file = ftFiles++;
 				final String head = "vsync=" + vsync + " drawables=" + drawables() + " target=" + defW + "x" + defH
 					+ " pacing=" + (PRESENT_PACING && !vsync) + " shown=" + (ftPresented - ftPresentedStart) + " frames"
@@ -7146,6 +7799,10 @@ public final class MGL {
 					+ " times, cost of a frame: " + gridCost / 1000L + " us, GPU run: " + gpuRun / 1000L + " us, lead: " + gridLead / 1000L + " us)"
 					+ " frames-ahead=" + (frames - 1) + " own-present-buffer=" + paceSplit + " present-sync=" + (vsync || paceDispSync)
 					+ " async-present=" + apOn() + " (replaced before the display took them: " + ftReplaced + ")" + " render-priority=" + prioOn
+					+ " drawable-first=" + (vsync ? earlyOn : earlyFree) + " edge=" + edge() / 1000L + " vsync-clock=" + (clock() ? gridK > 0 ? "on" : "waiting" : "off")
+					+ " start=" + (beat() || freeIs ? beatRefresh == 0L ? "waiting" : freeIs ? "free" : "beat" : "off") + (beatFull ? " fullscreen" : " window") + " aim=" + (freeIs ? beatFull ? freeAim : freeAimWindow : beatFull ? beatAim : beatAimWindow) / 1000L + " spin=" + beatSpin / 1000L
+					+ " realtime=" + realtimeIs + " ticks=" + (beatTicks ? tickBase != 0L ? "known" : "unknown" : "off") + " need=" + beatNeed(0, 20) / 1000L + "/" + beatNeed(1, 20) / 1000L
+					+ " beat-late=" + ftBeatLate + " beat-drained=" + ftBeatDrained + " per-refresh=" + freeK + " no-drawable=" + ftFreeNone
 					+ " tuning=" + paceBoundary / 1000L + "/" + paceHold / 1000L + "/" + (paceNewer ? 1 : 0) + "/" + (paceLock ? 1 : 0) + "/" + paceSafety / 1000L;
 				ftData = null;
 				ftX = null;
@@ -7157,7 +7814,8 @@ public final class MGL {
 			try {
 				// lunar-perf: "<start us> <hold us> [newest 0|1] [lock 0|1] [safety us] [gpu-aware 0|1] [grid 0-8] [frames ahead 1-3]
 				// [own present buffer 0|1] [display-synced presents 0|1] [drawables 0|2|3] [most frames per refresh 1-8]
-				// [grid budget percent] [shown frame by its place on the grid 0|1] [late drawing 0|1] [its aim us]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit, paceDispSync
+				// [grid budget percent] [shown frame by its place on the grid 0|1] [late drawing 0|1] [its aim us]
+				// [drawable first 0|1|2] [its edge us] [vsync by the clock 0|1]", see paceDue, paceLimiter, paceGpu, gridMode, setFrames, paceSplit, paceDispSync
 				java.io.File tune = new java.io.File("/tmp/graft-trace/pacing");
 				if (tune.exists()) {
 					String[] f = new String(java.nio.file.Files.readAllBytes(tune.toPath())).trim().split("\\s+");
@@ -7216,6 +7874,31 @@ public final class MGL {
 						lateAim = Math.max(-4000, Math.min(4000, Integer.parseInt(f[15]))) * 1000L;
 						gridReset();
 					}
+					if (f.length > 16) { // lunar-early
+						earlyOn = !"0".equals(f[16]);
+						earlyFree = "2".equals(f[16]);
+						layerMode();
+					}
+					if (f.length > 18) { // lunar-clock
+						clockOn = !"0".equals(f[18]);
+					}
+					if (f.length > 17) {
+						earlyEdge = Math.max(-6000, Math.min(4000, Integer.parseInt(f[17]))) * 1000L;
+						gridReset();
+					}
+					if (f.length > 23) { // lunar-beat: [frames begun late 0|1] [aim us] [spin us] [real-time 0|1] [ticks foretold 0|1]
+						beatConfig(!"0".equals(f[19]));
+						beatRefresh = 0L;
+						beatAim = beatAimWindow = Math.max(-8000, Math.min(800, Integer.parseInt(f[20]))) * 1000L;
+						beatSpin = Math.max(0, Math.min(4000, Integer.parseInt(f[21]))) * 1000L;
+						realtimeOn = !"0".equals(f[22]);
+						beatTicks = !"0".equals(f[23]);
+						freeRealtime = "2".equals(f[22]);
+						if (f.length > 24) { // [the same without vsync 0|1]
+							freeOn = !"0".equals(f[24]);
+							freeAim = freeAimWindow = beatAim;
+						}
+					}
 				}
 				java.io.File req = new java.io.File("/tmp/graft-trace/frametime");
 				if (req.exists()) {
@@ -7232,6 +7915,7 @@ public final class MGL {
 					ftCount = 0;
 					ftPresentedStart = ftPresented; // lunar-perf
 					ftInactive = 0; // lunar-perf
+					ftBeatLate = ftBeatDrained = ftFreeNone = 0; // lunar-beat
 					ftReplaced = ftHeld = ftNewer = ftUnseen = ftUnseenSent = ftMissed = ftUnsynced = ftLocked = ftBlended = ftGrid = ftGridOver = ftGridDrops = 0; // lunar-perf
 					ftEnd = now + Math.max(1, Math.min(300, secs)) * 1_000_000_000L;
 					ftX = new long[FT_MAX * FTX_COLS]; // lunar-pace
