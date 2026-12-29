@@ -174,6 +174,9 @@ static NSWindow *window;
 static CAMetalLayer *metalLayer;
 static volatile int closeRequested, grabbed, curX, curY, winW, winH, fullscreen;
 static double wheelAcc, moveAccX, moveAccY;
+static NSTimeInterval warpedAt; // main thread only; 0 = the last cursor warp's jump is behind us
+static BOOL wantsGrab; // main thread only; what the game asked for, grabbed is what the window has
+static void updateGrab(void);
 
 static void push(int type, int a, int b, int c, int d, int dx, int dy) {
 	pthread_mutex_lock(&qlock);
@@ -247,6 +250,14 @@ static unsigned char modDown[128];
 }
 - (void)moved:(NSEvent *)e {
 	[self pos:e];
+	// macOS reports a warp as movement in the next event: closing a menu turned the view back by as much as the pointer had
+	// moved in it. Now and then a normal event still comes in between (about 1 ms ahead), so movement counts again after
+	// 15 ms and one more event, which has the jump if the mouse was still until then.
+	if (warpedAt) {
+		if (e.timestamp > warpedAt + 0.015) warpedAt = 0;
+		push(3, 0, 0, curX, curY, 0, 0);
+		return;
+	}
 	// keep the fractional part (high-resolution mice and trackpads report sub-pixel deltas)
 	moveAccX += [e deltaX];
 	moveAccY -= [e deltaY];
@@ -267,7 +278,10 @@ static unsigned char modDown[128];
 - (void)otherMouseDragged:(NSEvent *)e { [self moved:e]; }
 - (void)scrollWheel:(NSEvent *)e {
 	[self pos:e];
-	double d = [e hasPreciseScrollingDeltas] ? [e scrollingDeltaY] / 10.0 : [e scrollingDeltaY];
+	double d = [e scrollingDeltaY];
+	// macOS turns the wheel sideways while Shift is held, which is also the key to sneak.
+	if (d == 0 && ([e modifierFlags] & NSEventModifierFlagShift)) d = [e scrollingDeltaX];
+	if ([e hasPreciseScrollingDeltas]) d /= 10.0;
 	wheelAcc += d;
 	int steps = (int)wheelAcc;
 	if (steps != 0) {
@@ -289,12 +303,15 @@ static unsigned char modDown[128];
 }
 - (void)windowDidEnterFullScreen:(NSNotification *)n { fullscreen = 1; }
 - (void)windowDidExitFullScreen:(NSNotification *)n { fullscreen = 0; }
+- (void)windowDidBecomeKey:(NSNotification *)n { updateGrab(); }
 - (void)windowDidResignKey:(NSNotification *)n {
 	memset(modDown, 0, sizeof modDown);
+	updateGrab();
 }
 @end
 
 static MCDelegate *delegate;
+static id playing; // keeps App Nap from slowing the game's ticks while its window is covered or minimized
 
 JNIEXPORT jlong FN(winCreate)(JNIEnv *env, jclass c, jint w, jint h, jstring title, jboolean activate) {
 	const char *t = (*env)->GetStringUTFChars(env, title, NULL);
@@ -329,6 +346,10 @@ JNIEXPORT jlong FN(winCreate)(JNIEnv *env, jclass c, jint w, jint h, jstring tit
 			[window orderFront:nil];
 		}
 		[window makeFirstResponder:view];
+		if (!playing) {
+			playing = [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+				reason:@"The game goes on in the background"] retain];
+		}
 		winW = w;
 		winH = h;
 		result = (jlong)metalLayer;
@@ -337,7 +358,16 @@ JNIEXPORT jlong FN(winCreate)(JNIEnv *env, jclass c, jint w, jint h, jstring tit
 }
 
 JNIEXPORT void FN(winDestroy)(JNIEnv *e, jclass c) {
-	onMain(^{ [window orderOut:nil]; });
+	onMain(^{
+		wantsGrab = NO;
+		[window orderOut:nil];
+		updateGrab();
+		if (playing) {
+			[[NSProcessInfo processInfo] endActivity:playing];
+			[playing release];
+			playing = nil;
+		}
+	});
 }
 
 JNIEXPORT void FN(winSetTitle)(JNIEnv *env, jclass c, jstring title) {
@@ -400,6 +430,7 @@ static void warpTo(int x, int y) {
 	CGWarpMouseCursorPosition(CGPointMake(r.origin.x, screenH - r.origin.y));
 	// re-associating right after the warp avoids macOS freezing real mouse input for ~0.25 s
 	CGAssociateMouseAndMouseCursorPosition(!grabbed);
+	warpedAt = [[NSProcessInfo processInfo] systemUptime]; // the clock of NSEvent.timestamp
 	curX = x;
 	curY = y;
 }
@@ -408,19 +439,25 @@ JNIEXPORT void FN(setCursorPosition)(JNIEnv *e, jclass c, jint x, jint y) {
 	onMain(^{ warpTo(x, y); });
 }
 
+// The window holds the pointer only while it is the key window; it takes it again when it comes back.
+static void updateGrab(void) {
+	BOOL capture = wantsGrab && [window isKeyWindow];
+	if (capture == (grabbed != 0)) return;
+	grabbed = capture;
+	if (capture) {
+		[NSCursor hide];
+		warpTo(winW / 2, winH / 2);
+	} else {
+		CGAssociateMouseAndMouseCursorPosition(true);
+		if ([window isKeyWindow]) warpTo(winW / 2, winH / 2);
+		[NSCursor unhide];
+	}
+}
+
 JNIEXPORT void FN(setGrabbed)(JNIEnv *e, jclass c, jboolean g) {
 	onMain(^{
-		if ((g != 0) == (grabbed != 0)) return;
-		grabbed = g;
-		if (g) {
-			[NSCursor hide];
-			warpTo(winW / 2, winH / 2);
-			CGAssociateMouseAndMouseCursorPosition(false);
-		} else {
-			CGAssociateMouseAndMouseCursorPosition(true);
-			warpTo(winW / 2, winH / 2);
-			[NSCursor unhide];
-		}
+		wantsGrab = g != 0;
+		updateGrab();
 	});
 }
 

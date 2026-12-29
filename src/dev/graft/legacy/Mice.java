@@ -172,7 +172,7 @@ public final class Mice {
 		dx = dy = 0;
 	}
 
-	/** lunar-cursor: see starr/src/graftfast.m. Tried until Lunar's library is there. */
+	/** lunar-cursor: see native/graftfast.m. Tried until Lunar's library is there. */
 	private static void hookCursor() {
 		if (!cursorHooked) {
 			try {

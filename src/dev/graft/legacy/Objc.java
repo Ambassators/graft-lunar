@@ -6,7 +6,7 @@ import java.nio.ByteOrder;
 import java.util.Map;
 
 /**
- * JNI bridge to metalbridge.dylib (starr/src/graft.m, universal arm64 + x86_64): Objective-C sends, Metal
+ * JNI bridge to metalbridge.dylib (native/graft.m, universal arm64 + x86_64): Objective-C sends, Metal
  * calls that take structs, raw memory, and the window/input that replace LWJGL's Display.
  */
 final class Objc {

@@ -7,7 +7,7 @@ import java.util.TreeSet;
 
 /**
  * lunar-terrain: vertex memory of chunk layers, cut out of a few large MTLBuffers, so that the ~2700 chunk draws of a frame
- * need a buffer bind only where the arena changes (starr/src/graftfast.m, drawChunks). A block is named by a negative long (Metal
+ * need a buffer bind only where the arena changes (native/graftfast.m, drawChunks). A block is named by a negative long (Metal
  * object pointers are positive): bit 63 | size in units << 36 | arena << 20 | offset in units. A unit is 112 bytes, four
  * 28-byte or two 56-byte vertices, so a block always starts at a whole vertex of either layout.
  *

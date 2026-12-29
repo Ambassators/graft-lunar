@@ -13,7 +13,14 @@ import java.nio.file.attribute.PosixFilePermissions;
 /** The renderer and timing JNI classes share one library per class loader. */
 final class NativeLibraries {
 	static {
-		load("metalbridge.dylib"); // The only native library. Built in the starr repository and updated by hand.
+		// Built from native/ (tools/build-native.sh). There is a second version, starr's own, which is installed by hand in
+		// Application Support and is then the one loaded. -Dgraft.metalbridge=<file> loads that file instead of either.
+		String other = System.getProperty("graft.metalbridge");
+		if (other != null) {
+			System.load(Paths.get(other).toAbsolutePath().toString());
+		} else {
+			load("metalbridge.dylib");
+		}
 	}
 
 	private NativeLibraries() {
