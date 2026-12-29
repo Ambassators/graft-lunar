@@ -24,7 +24,8 @@ import java.util.concurrent.locks.LockSupport;
  * On-demand sampler of the game's render thread, for finding what a long frame spends its time in.
  *
  * <p>The game's JVM refuses external profilers (no attach mechanism), so this runs inside it. It does nothing
- * until {@code /tmp/graft-trace/profile} appears (content: seconds to record, default 30, at most 120). It then
+ * until {@code /tmp/graft-trace/profile} appears (content: seconds to record, default 30, at most 120,
+ * and optionally the shortest frame to call slow in ms, in place of the rule below). It then
  * takes the "Client thread" stack every millisecond together with Graft's frame counter, groups the samples by frame,
  * and writes {@code /tmp/graft-trace/profile-<n>.txt}: each slow frame (at least 8 ms and two and a half times the
  * usual one) with what it waited for or was doing, then what the slow and the ordinary frames did as a whole.
@@ -57,9 +58,9 @@ final class StallProfiler implements Runnable {
             try {
                 Thread.sleep(500L);
                 if (TRIGGER.isFile()) {
-                    int seconds = readSeconds();
+                    int[] request = readRequest();
                     TRIGGER.delete();
-                    this.record(seconds);
+                    this.record(request[0], request[1]);
                 }
             }
             catch (Throwable error) {
@@ -69,14 +70,18 @@ final class StallProfiler implements Runnable {
         }
     }
 
-    private static int readSeconds() {
+    /** Seconds to record, and the shortest slow frame in ms (0 = by the usual frame). */
+    private static int[] readRequest() {
+        int[] request = {30, 0};
         try {
-            String text = new String(Files.readAllBytes(TRIGGER.toPath()), StandardCharsets.UTF_8).trim();
-            return Math.max(1, Math.min(120, Integer.parseInt(text)));
+            String[] text = new String(Files.readAllBytes(TRIGGER.toPath()), StandardCharsets.UTF_8).trim().split("\\s+");
+            request[0] = Math.max(1, Math.min(120, Integer.parseInt(text[0])));
+            request[1] = text.length < 2 ? 0 : Math.max(0, Integer.parseInt(text[1]));
         }
         catch (Throwable unreadable) {
-            return 30;
+            // the defaults
         }
+        return request;
     }
 
     private static final class Sample {
@@ -97,7 +102,7 @@ final class StallProfiler implements Runnable {
         }
     }
 
-    private void record(int seconds) throws Exception {
+    private void record(int seconds, int slowMillis) throws Exception {
         Thread client = null;
         for (Thread thread : Thread.getAllStackTraces().keySet()) {
             if ("Client thread".equals(thread.getName())) {
@@ -136,10 +141,10 @@ final class StallProfiler implements Runnable {
                 next = System.nanoTime();
             }
         }
-        this.report(samples, seconds);
+        this.report(samples, seconds, slowMillis);
     }
 
-    private void report(List<Sample> samples, int seconds) throws Exception {
+    private void report(List<Sample> samples, int seconds, int slowMillis) throws Exception {
         // Frame spans: from a frame's first sample to the next frame's first sample.
         List<int[]> ranges = new ArrayList<int[]>();
         int from = 0;
@@ -155,7 +160,7 @@ final class StallProfiler implements Runnable {
         }
         long[] sorted = spans.clone();
         Arrays.sort(sorted);
-        final long limit = Math.max(LONG_FRAME_NANOS, sorted[sorted.length / 2] * 5L / 2L);
+        final long limit = slowMillis > 0 ? slowMillis * 1_000_000L : Math.max(LONG_FRAME_NANOS, sorted[sorted.length / 2] * 5L / 2L);
         List<long[]> worst = new ArrayList<long[]>(); // {range, span}
         List<Sample> slow = new ArrayList<Sample>();
         List<Sample> normal = new ArrayList<Sample>();

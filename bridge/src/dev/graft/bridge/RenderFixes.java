@@ -45,6 +45,10 @@ import org.objectweb.asm.tree.VarInsnNode;
  *     block entity from a mod or with a larger range than usual (beacons) is gone through as before.</li>
  * <li>{@code graft.bridge.lightLookup}: World looks up the light of every (block) entity drawn with up to 13 chunk
  *     lookups and 10 new positions. The same answer with three lookups or so: see Graft's LightLookup.</li>
+ * <li>{@code graft.bridge.unloadLists}: when chunks unload, World takes their entities and block entities out of its
+ *     lists with {@code List.removeAll(List)}, which goes through the whole list of removed ones for each one loaded,
+ *     and for block entities twice. Running past bases full of chests that was 30 to 180 ms in one tick. The removed
+ *     ones are now looked up in a set. The same ones go: both ask {@code equals}, and Entity's hash code fits it.</li>
  * <li>{@code graft.bridge.taskLock}: not speed but a freeze for good. Minecraft runs the tasks other threads have
  *     queued for it (packets among them) while it holds the queue's lock. A task that changes the world waits for the
  *     chunk builders to finish, and a builder that queues a task meanwhile waits for the lock. The lock is now held
@@ -93,6 +97,7 @@ final class RenderFixes implements ClassFileTransformer {
     static final String TILE_RANGE = "graft.bridge.tileRange";
     static final String TILE_LISTS = "graft.bridge.tileLists";
     static final String LIGHT_LOOKUP = "graft.bridge.lightLookup";
+    static final String UNLOAD_LISTS = "graft.bridge.unloadLists";
     static final String WALK_BOUNDS = "graft.bridge.walkBounds";
     static final String DIRECT_FORGE = "graft.bridge.directForge";
     static final String ARMOR_PATH = "graft.bridge.armorPath";
@@ -242,7 +247,7 @@ final class RenderFixes implements ClassFileTransformer {
     }
 
     static void install(Instrumentation instrumentation) {
-        if (enabled(TILE_RANGE) || enabled(TILE_LISTS) || enabled(LIGHT_LOOKUP) || enabled(FRAME_ITEMS) || enabled(WALK_BOUNDS) || enabled(DIRECT_FORGE) || enabled(ARMOR_PATH)
+        if (enabled(TILE_RANGE) || enabled(TILE_LISTS) || enabled(LIGHT_LOOKUP) || enabled(UNLOAD_LISTS) || enabled(FRAME_ITEMS) || enabled(WALK_BOUNDS) || enabled(DIRECT_FORGE) || enabled(ARMOR_PATH)
                 || enabled(FPS_LIMIT) || enabled(SHADER_SETUP) || enabled(SETTINGS_BUTTON) || enabled(TASK_LOCK)
                 || enabled(HEART_FLASH)
                 || enabled(MODEL_BATCH) || enabled(ITEM_MODELS)
@@ -292,6 +297,7 @@ final class RenderFixes implements ClassFileTransformer {
         }
         else if (WORLD.equals(className)) {
             current = apply(LIGHT_LOOKUP, className, current);
+            current = apply(UNLOAD_LISTS, className, current);
         }
         else if (ARMOR_LAYER.equals(className)) {
             current = apply(ARMOR_PATH, className, current);
@@ -390,6 +396,9 @@ final class RenderFixes implements ClassFileTransformer {
             else if (LIGHT_LOOKUP.equals(fix)) {
                 done = lookUpLightOnce(node);
             }
+            else if (UNLOAD_LISTS.equals(fix)) {
+                done = removeFromSets(node);
+            }
             else if (WALK_BOUNDS.equals(fix)) {
                 done = boundWalk(node);
             }
@@ -459,6 +468,9 @@ final class RenderFixes implements ClassFileTransformer {
         }
         if (FRAME_ITEMS.equals(fix)) {
             return false; // a second time there is no item entity to find
+        }
+        if (UNLOAD_LISTS.equals(fix)) {
+            return false; // looks for itself, see removeFromSets
         }
         if (SHADER_SETUP.equals(fix)) {
             return false; // a second time sets the same values again
@@ -858,6 +870,27 @@ final class RenderFixes implements ClassFileTransformer {
      * </pre>
      * Only when the three methods LightLookup stands in for are the ones it was written after.
      */
+    private static String removeFromSets(ClassNode node) {
+        MethodNode update = method(node, "func_72939_s", "()V"); // updateEntities
+        List<AbstractInsnNode> calls = new ArrayList<AbstractInsnNode>();
+        for (AbstractInsnNode insn = update.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+            if (isCall(insn, "java/util/List", "removeAll")) {
+                require(!isCall(previous(insn), "java/util/HashSet", "<init>"), "already there");
+                calls.add(insn);
+            }
+        }
+        require(!calls.isEmpty(), "no removals"); // three: entities, ticking and all block entities
+        for (AbstractInsnNode call : calls) { // list, removed -> list, new HashSet(removed)
+            InsnList set = new InsnList();
+            set.add(new TypeInsnNode(Opcodes.NEW, "java/util/HashSet"));
+            set.add(new InsnNode(Opcodes.DUP_X1));
+            set.add(new InsnNode(Opcodes.SWAP));
+            set.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, "java/util/HashSet", "<init>", "(Ljava/util/Collection;)V", false));
+            update.instructions.insertBefore(call, set);
+        }
+        return "unloaded (block) entities are looked up in a set (" + calls.size() + " lists)";
+    }
+
     private static String lookUpLightOnce(ClassNode node) {
         MethodNode combined = method(node, "func_175626_b", "(L" + BLOCK_POS + ";I)I");
         requireCode(combined, 1662091200);
