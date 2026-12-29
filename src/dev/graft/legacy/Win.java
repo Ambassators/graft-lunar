@@ -205,6 +205,9 @@ public final class Win {
 		fullscreen = f;
 		if (created) {
 			Objc.winSetFullscreen(f);
+			// On the way out the game goes back to the size it was started with (1280x720) and waits to hear of another. The
+			// window can come back at the size pump() saw last, and then nothing told it: it drew into a corner of the window.
+			resizePending = true;
 		}
 	}
 
